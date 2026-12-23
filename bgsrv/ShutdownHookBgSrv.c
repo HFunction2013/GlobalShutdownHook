@@ -273,7 +273,6 @@ static HFONT     g_hFont = NULL;
 static HFONT     g_hTitleFont = NULL;
 static HANDLE    g_hDriver = INVALID_HANDLE_VALUE;
 static ULONG     g_lastLockState = 0xFFFFFFFF;
-static ULONG     g_localBlockedCount = 0;  /* BgSrv 本地辅助统计 */
 static BOOL      g_bDriverWasAvailable = FALSE;  /* 跟踪驱动是否之前可用 */
 
 /* issue #2: 关闭拦截。仅在合法退出路径（驱动被卸载 / 客户端请求退出）前置 TRUE，
@@ -283,6 +282,7 @@ static BOOL      g_bAllowClose = FALSE;
 /* issue #5: Auxiliary 拦截计数通知 */
 static HANDLE    g_hAuxDriver = INVALID_HANDLE_VALUE;
 static ULONG     g_lastAuxBlockedCount = 0;
+static ULONG     g_auxBlockedTotal = 0;  /* issue #10: real interception count from Auxiliary */
 
 /* 最新驱动状态缓存 */
 static GSH_LOCK_STATUS g_currentStatus = {0};
@@ -310,10 +310,11 @@ static BOOL QueryDriverStatus(VOID)
                               NULL, 0, &g_currentStatus, sizeof(g_currentStatus),
                               &bytesReturned, NULL);
     if (ok) {
-        /* 合并本地统计的 blocked count */
-        if (g_currentStatus.BlockedCount < g_localBlockedCount) {
-            g_currentStatus.BlockedCount = g_localBlockedCount;
-        }
+        /* issue #10: show real interception statistics. The GSH counter only
+         * tracks its own hook layer; the Auxiliary counter tracks blocked
+         * shutdown syscalls. Sum both. The old fabricated localBlockedCount
+         * (incremented on lock-state changes) is gone. */
+        g_currentStatus.BlockedCount += g_auxBlockedTotal;
     }
     return ok;
 }
@@ -338,6 +339,7 @@ static ULONG QueryAuxBlockedDelta(VOID)
     }
     ULONG delta = (current > g_lastAuxBlockedCount) ? (current - g_lastAuxBlockedCount) : 0;
     g_lastAuxBlockedCount = current;
+    g_auxBlockedTotal = current;  /* issue #10: absolute total for the overlay */
     return delta;
 }
 
@@ -490,10 +492,9 @@ static LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                 g_bDriverWasAvailable = TRUE;
             }
 
-            /* 检测 LOCKED 状态变化：UNLOCKED -> LOCKED 时弹窗+计数 */
+            /* 检测 LOCKED 状态变化：UNLOCKED -> LOCKED 时弹窗提示（不计入 Blocked 统计） */
             if (driverOk && g_currentStatus.LockState == GSH_LOCKED && oldState != GSH_LOCKED
                 && g_lastLockState != GSH_LOCKED) {
-                g_localBlockedCount++;
                 MessageBoxW(NULL,
                     L"A shutdown attempt was blocked by GlobalShutdownHook.\n\n"
                     L"Driver is LOCKED. Use 'ShutdownHookClient.exe unlock' to allow shutdown.",

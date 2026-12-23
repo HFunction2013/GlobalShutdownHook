@@ -798,6 +798,21 @@ static int CmdShutdownNow(HANDLE hDriver)
     printf("WARNING: This will force a system shutdown immediately.\n");
     WCHAR password[GSH_MAX_PASS_LEN];
     ReadPassword("Enter password to confirm: ", password, GSH_MAX_PASS_LEN);
+
+    /* issue #11: arm the Auxiliary syscall passthrough window first so the
+     * shutdown is not blocked at the NtShutdownSystem layer (#5 trampoline). */
+    {
+        HANDLE hAux = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hAux != INVALID_HANDLE_VALUE)
+        {
+            DWORD br = 0;
+            DeviceIoControl(hAux, IOCTL_AUX_ARM_SHUTDOWN, NULL, 0, NULL, 0, &br, NULL);
+            CloseHandle(hAux);
+        }
+    }
+
     DBG_PRINT("Sending IOCTL_GSH_SHUTDOWN_NOW with password length=%d", wcslen(password));
     DWORD bytesReturned;
     if (!DeviceIoControl(hDriver, IOCTL_GSH_SHUTDOWN_NOW,
@@ -984,8 +999,38 @@ static int CmdInit(VOID)
         }
     }
 
-    /* 6. PPL 保护 — 通过独立 PPLControl.exe 实现 (依赖 RTCore64.sys) */
+    /* 6. PPL 保护 - 优先 Auxiliary 内核 IOCTL，失败回退独立 PPLControl.exe (依赖 RTCore64.sys) */
     {
+        BOOL pplDone = FALSE;
+        /* issue #7: Auxiliary resolves the target via PsLookupProcessByProcessId
+         * (works even after DKOM hiding), needs no BYOVD driver, and the kernel
+         * verifies the write by read-back. */
+        {
+            HANDLE hAuxPpl = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hAuxPpl != INVALID_HANDLE_VALUE)
+            {
+                AUX_PROTECTION_INPUT req;
+                DWORD br = 0;
+                req.Pid = (HANDLE)(ULONG_PTR)bgSrvPidVal;
+                req.ProtectionLevel = PROTECTION_LEVEL_WINTCB;
+                if (DeviceIoControl(hAuxPpl, IOCTL_AUX_SET_PROTECTION, &req, sizeof(req),
+                                    NULL, 0, &br, NULL))
+                {
+                    printf("[OK] BgSrv set to PPL-WinTcb via Auxiliary (kernel read-back verified).\n");
+                    pplDone = TRUE;
+                }
+                else
+                {
+                    fprintf(stderr, "[WARN] Auxiliary PPL IOCTL failed: %lu, trying PPLControl.exe\n", GetLastError());
+                }
+                CloseHandle(hAuxPpl);
+            }
+        }
+
+        if (!pplDone)
+        {
         DBG_PRINT("Starting PPL protection setup...");
 
         /* 从内嵌数据释放 RTCore64.sys 到临时文件 */
@@ -1077,6 +1122,7 @@ static int CmdInit(VOID)
         {
             fprintf(stderr, "[WARN] GdrvLoadDriver(RTCore64) failed (code=%d). PPL protection skipped.\n", rcRtc);
             DBG_PRINT("RTCore64 load failed, last status=%lu", GdrvGetLastStatus());
+        }
         }
     }
 

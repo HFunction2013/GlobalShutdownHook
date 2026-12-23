@@ -15,6 +15,9 @@
 #include "imports.hpp"
 #include "Auxiliary.h"
 
+/* Exported by ntoskrnl; required for typed handle reference (issue #8). */
+extern "C" NTKERNELAPI POBJECT_TYPE *PsProcessType;
+
 /* ============================================================
  *  全局变量
  * ============================================================ */
@@ -153,32 +156,80 @@ static PWCHAR AuxFindSubstring(PWCHAR str, PWCHAR search)
  *  SectionSignatureLevel，不再依赖外部 PPLcontrol.exe。
  * ============================================================ */
 
+/* Signing-level constants (values from PPLcontrol Utils.h). */
+#ifndef SE_SIGNING_LEVEL_UNCHECKED
+#define SE_SIGNING_LEVEL_UNCHECKED        0x00
+#define SE_SIGNING_LEVEL_AUTHENTICODE     0x04
+#define SE_SIGNING_LEVEL_STORE            0x06
+#define SE_SIGNING_LEVEL_ANTIMALWARE      0x07
+#define SE_SIGNING_LEVEL_MICROSOFT        0x08
+#define SE_SIGNING_LEVEL_DYNAMIC_CODEGEN  0x0B
+#define SE_SIGNING_LEVEL_WINDOWS          0x0C
+#define SE_SIGNING_LEVEL_WINDOWS_TCB      0x0E
+#endif
+
 static LONG g_OffsetProtection = -1;
 
-static LONG AuxFindProtectionOffset(void)
+/* issue #7: PPLcontrol OffsetFinder method - the routines read a BYTE field
+ * (8A 81 mov al / 0F B6 81 movzx encodings), both carry the displacement at
+ * +2, so read the WORD there instead of guessing instruction patterns. */
+static LONG AuxReadRoutineWord(PCWSTR RoutineName, ULONG ByteOffset)
 {
     UNICODE_STRING routineName;
-    RtlInitUnicodeString(&routineName, L"PsIsProtectedProcess");
+    RtlInitUnicodeString(&routineName, RoutineName);
     PUCHAR pFunc = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
     if (!pFunc)
         return -1;
+    USHORT value = *(PUSHORT)(pFunc + ByteOffset);
+    if (value > 0x0FFF)
+        return -1;
+    return (LONG)value;
+}
 
-    /* PsIsProtectedProcess 在 x64 上的典型实现:
-     *   48 8B 81 <disp32>      mov rax, [rcx+disp32]
-     *   8B 81 <disp32>         mov eax, [rcx+disp32]
-     * 遍历前 64 字节找该模式。 */
-    for (ULONG i = 0; i < 64; i++)
-    {
-        if (pFunc[i] == 0x48 && pFunc[i + 1] == 0x8B && pFunc[i + 2] == 0x81)
-        {
-            return *(LONG *)(pFunc + i + 3);
-        }
-        if (pFunc[i] == 0x8B && pFunc[i + 1] == 0x81)
-        {
-            return *(LONG *)(pFunc + i + 2);
-        }
+static LONG AuxFindProtectionOffset(void)
+{
+    LONG offsetA = AuxReadRoutineWord(L"PsIsProtectedProcess", 2);
+    LONG offsetB = AuxReadRoutineWord(L"PsIsProtectedProcessLight", 2);
+    if (offsetA < 0 || offsetA != offsetB)
+        return -1;
+    return offsetA;
+}
+
+static LONG AuxFindActiveProcessLinksOffset(void)
+{
+    LONG pidOffset = AuxReadRoutineWord(L"PsGetProcessId", 3);
+    if (pidOffset < 0)
+        return -1;
+    return pidOffset + (LONG)sizeof(HANDLE);
+}
+
+/* Signer -> SE_SIGNING_LEVEL tables (PPLcontrol Utils.cpp). */
+static UCHAR AuxGetSignatureLevel(UCHAR SignerType)
+{
+    switch (SignerType) {
+    case 0: return SE_SIGNING_LEVEL_UNCHECKED;       /* None */
+    case 1: return SE_SIGNING_LEVEL_AUTHENTICODE;    /* Authenticode */
+    case 2: return SE_SIGNING_LEVEL_DYNAMIC_CODEGEN; /* CodeGen */
+    case 3: return SE_SIGNING_LEVEL_ANTIMALWARE;     /* Antimalware */
+    case 4: return SE_SIGNING_LEVEL_WINDOWS;         /* Lsa */
+    case 5: return SE_SIGNING_LEVEL_WINDOWS;         /* Windows */
+    case 6: return SE_SIGNING_LEVEL_WINDOWS_TCB;     /* WinTcb */
+    default: return 0xFF;
     }
-    return -1;
+}
+
+static UCHAR AuxGetSectionSignatureLevel(UCHAR SignerType)
+{
+    switch (SignerType) {
+    case 0: return SE_SIGNING_LEVEL_UNCHECKED;       /* None */
+    case 1: return SE_SIGNING_LEVEL_AUTHENTICODE;    /* Authenticode */
+    case 2: return SE_SIGNING_LEVEL_STORE;           /* CodeGen */
+    case 3: return SE_SIGNING_LEVEL_ANTIMALWARE;     /* Antimalware */
+    case 4: return SE_SIGNING_LEVEL_MICROSOFT;       /* Lsa */
+    case 5: return SE_SIGNING_LEVEL_WINDOWS;         /* Windows */
+    case 6: return SE_SIGNING_LEVEL_WINDOWS;         /* WinTcb: actually 'Windows' */
+    default: return 0xFF;
+    }
 }
 
 static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
@@ -191,23 +242,52 @@ static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
         return STATUS_NOT_SUPPORTED;
     }
 
+    /* issue #7: Protection = (SignerType<<4)|Level; the two signing levels
+     * live at Protection-2 / Protection-1 and must come from the signer
+     * lookup table (WinTcb -> 0x0E / 0x0C), NOT the raw protection byte. */
+    UCHAR signerType = (protectionLevel >> 4) & 0xF;
+    UCHAR signatureLevel;
+    UCHAR sectionSignatureLevel;
+    if (protectionLevel == PROTECTION_LEVEL_NONE)
+    {
+        signatureLevel = SE_SIGNING_LEVEL_UNCHECKED;
+        sectionSignatureLevel = SE_SIGNING_LEVEL_UNCHECKED;
+    }
+    else
+    {
+        signatureLevel = AuxGetSignatureLevel(signerType);
+        sectionSignatureLevel = AuxGetSectionSignatureLevel(signerType);
+        if (signatureLevel == 0xFF || sectionSignatureLevel == 0xFF)
+            return STATUS_INVALID_PARAMETER;
+    }
+
     PEPROCESS pEProcess = NULL;
     NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
     if (!NT_SUCCESS(status))
         return status;
 
     PUCHAR pProc = (PUCHAR)pEProcess;
-    pProc[g_OffsetProtection]     = protectionLevel; /* Protection   */
-    pProc[g_OffsetProtection + 1] = protectionLevel; /* SignatureLevel */
-    pProc[g_OffsetProtection + 2] = protectionLevel; /* SectionSignatureLevel */
+    pProc[g_OffsetProtection]     = protectionLevel;       /* Protection */
+    pProc[g_OffsetProtection - 2] = signatureLevel;        /* SignatureLevel */
+    pProc[g_OffsetProtection - 1] = sectionSignatureLevel; /* SectionSignatureLevel */
+
+    /* Read back to confirm the protection actually took effect. */
+    UCHAR effective = pProc[g_OffsetProtection];
     ObDereferenceObject(pEProcess);
 
-    DbgPrintEx(0, 0, "[Auxiliary] SetProcessProtection PID=%p level=0x%X offset=%ld\n",
-               pid, protectionLevel, g_OffsetProtection);
+    if (effective != protectionLevel)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] SetProcessProtection PID=%p FAILED: read-back 0x%02X != 0x%02X\n",
+                   pid, effective, protectionLevel);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    DbgPrintEx(0, 0, "[Auxiliary] SetProcessProtection PID=%p level=0x%02X offset=%ld sig=0x%02X secsig=0x%02X OK\n",
+               pid, protectionLevel, g_OffsetProtection, signatureLevel, sectionSignatureLevel);
     return STATUS_SUCCESS;
 }
 
-static LONG g_OffsetActiveProcessLinks = 0x448; /* Win10 1903+ */
+static LONG g_OffsetActiveProcessLinks = -1; /* resolved from PsGetProcessId */
 
 /* 保存被隐藏进程的原始链表指针，用于恢复 */
 static LIST_ENTRY g_HiddenProcessLinks;
@@ -218,6 +298,14 @@ static NTSTATUS AuxHideProcess(HANDLE pid)
 {
     if (g_bProcessHidden)
         return STATUS_SUCCESS;
+
+    if (g_OffsetActiveProcessLinks < 0)
+        g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
+    if (g_OffsetActiveProcessLinks < 0)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] HideProcess: cannot resolve ActiveProcessLinks offset\n");
+        return STATUS_NOT_SUPPORTED;
+    }
 
     PEPROCESS pEProcess = NULL;
     NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
@@ -250,6 +338,11 @@ static NTSTATUS AuxUnhideProcess(HANDLE pid)
 {
     if (!g_bProcessHidden || g_HiddenPid != pid)
         return STATUS_SUCCESS;
+
+    if (g_OffsetActiveProcessLinks < 0)
+        g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
+    if (g_OffsetActiveProcessLinks < 0)
+        return STATUS_NOT_SUPPORTED;
 
     PEPROCESS pEProcess = NULL;
     NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
@@ -348,12 +441,21 @@ static NTSTATUS NTAPI FakeNtUnloadDriver(PUNICODE_STRING DriverServiceName)
 
 static NTSTATUS NTAPI FakeNtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus)
 {
+    /* issue #8: let the legit quit path terminate BgSrv. */
+    if (g_Quitting)
+        return ((NtTerminateProcess_t)g_OriginalNtTerminateProcess)(ProcessHandle, ExitStatus);
+
     /* 检查是否是终止 BgSrv 进程 */
     if (g_BgSrvPid != NULL)
     {
         PEPROCESS pProcess = NULL;
-        if (NT_SUCCESS(ObReferenceObjectByHandle(ProcessHandle, 0x1000,
-                                                 NULL, KernelMode, (PVOID *)&pProcess, NULL)))
+        /* issue #8: the handle comes from a user-mode syscall, so it must be
+         * referenced with the previous access mode (KernelMode made
+         * ObReferenceObjectByHandle fail and the BgSrv check never fired).
+         * PsProcessType is required to validate the handle type. */
+        if (NT_SUCCESS(ObReferenceObjectByHandle(ProcessHandle, PROCESS_QUERY_LIMITED_INFORMATION,
+                                                 *PsProcessType, ExGetPreviousMode(),
+                                                 (PVOID *)&pProcess, NULL)))
         {
             HANDLE targetPid = PsGetProcessId(pProcess);
             ObDereferenceObject(pProcess);
@@ -665,8 +767,7 @@ VOID DriverUnload(PDRIVER_OBJECT driver)
         delay.QuadPart = -500 * 10000 * 20; /* 10s，确保所有 CPU 退出回调 */
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
-    DbgPrintEx(0, 0, "[Auxiliary] Waited 2s for all CPUs to exit hook callback\n");
-    DbgPrintEx(0, 0, "[Auxiliary] Waited 500ms for all CPUs to exit hook callback\n");
+    DbgPrintEx(0, 0, "[Auxiliary] Waited 10s for all CPUs to exit hook callback\n");
 
     /* 删除符号链接和设备对象 */
     if (g_DosDeviceName.Buffer)

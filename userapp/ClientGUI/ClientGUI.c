@@ -62,10 +62,15 @@ typedef struct {
 
 static HANDLE g_hDriver=INVALID_HANDLE_VALUE, g_hAux=INVALID_HANDLE_VALUE;
 static HWND g_hOutput=NULL, g_hWnd=NULL;
-static HFONT g_hFont=NULL, g_hFontBold=NULL, g_hFontSmall=NULL;
+static HFONT g_hFont=NULL, g_hFontBold=NULL, g_hFontSmall=NULL, g_hFontOutput=NULL;
 static CustomButton g_buttons[16];
 static int g_buttonCount=0;
 static BOOL g_bMonitoring=FALSE;
+/* issue #6: DPI awareness, working hover state, cached brushes (no GDI leak). */
+static UINT g_dpi=96;
+static HBRUSH g_hbrBg=NULL, g_hbrSurface=NULL;
+static BOOL g_bMouseTracking=FALSE;
+static int Scale(int v) { return MulDiv(v,(int)g_dpi,96); }
 
 static const char* FunctionIdToString(ULONG id) {
     switch(id) {
@@ -127,9 +132,9 @@ static LRESULT CALLBACK ModalDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
     }
     case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
         HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_SURFACE); SetTextColor(hdc,COLOR_TEXT);
-        return (LRESULT)CreateSolidBrush(COLOR_SURFACE);
+        return (LRESULT)g_hbrSurface;
     }
-    case WM_CTLCOLORBTN: { HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_BG); return (LRESULT)CreateSolidBrush(COLOR_BG); }
+    case WM_CTLCOLORBTN: { HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_BG); return (LRESULT)g_hbrBg; }
     case WM_COMMAND:
         if(LOWORD(wParam)==IDOK) {
             if(dlg->numFields>=1&&dlg->hEdit1) GetWindowTextW(dlg->hEdit1,dlg->result1,256);
@@ -510,15 +515,34 @@ static void HandleButtonClick(int id, HINSTANCE hInst) {
     case ID_BTN_SHUTDOWNNOW: CmdShutdownNow(hInst); break;
     }
 }
+/* issue #6: buttons span the full client width, labels never clip offscreen,
+ * everything scales with DPI. Shared by WM_SIZE and WM_PAINT. */
 static void GetButtonRect(int index, RECT* rc) {
-    int btnW=100,btnH=28,gap=6,startX=100,startY=5;
+    RECT cr={0}; if(g_hWnd) GetClientRect(g_hWnd,&cr);
+    int margin=Scale(15),gap=Scale(8),labelH=Scale(18),groupGap=Scale(12);
+    int btnH=Scale(32),cols=4;
+    int avail=(cr.right-cr.left)-2*margin;
+    int btnW=(avail-(cols-1)*gap)/cols;
     int groupStartIdx[4]={0,4,8,12};
     int group=g_buttons[index].group;
     int idxInGroup=index-groupStartIdx[group];
-    rc->left=startX+idxInGroup*(btnW+gap);
-    rc->top=startY+group*(btnH+gap+16);
+    rc->left=margin+idxInGroup*(btnW+gap);
+    rc->top=margin+labelH+group*(labelH+btnH+groupGap);
     rc->right=rc->left+btnW;
     rc->bottom=rc->top+btnH;
+}
+static int GetOutputTop(void) {
+    return Scale(15)+4*(Scale(18)+Scale(32)+Scale(12))+Scale(8);
+}
+
+static void CreateGuiFonts(void) {
+    if(g_hFont)DeleteObject(g_hFont); if(g_hFontBold)DeleteObject(g_hFontBold);
+    if(g_hFontSmall)DeleteObject(g_hFontSmall); if(g_hFontOutput)DeleteObject(g_hFontOutput);
+    g_hFont=CreateFontW(-Scale(15),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    g_hFontBold=CreateFontW(-Scale(15),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    g_hFontSmall=CreateFontW(-Scale(12),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    /* issue #6: monospace output so tabular status/list text aligns. */
+    g_hFontOutput=CreateFontW(-Scale(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,FIXED_PITCH|FF_MODERN,L"Consolas");
 }
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -526,49 +550,76 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     switch(msg) {
     case WM_CREATE: {
         g_hWnd=hWnd; s_hInst=((LPCREATESTRUCTW)lParam)->hInstance; RegisterModalDlgClass(s_hInst);
-        g_hFont=CreateFontW(14,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-        g_hFontBold=CreateFontW(14,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-        g_hFontSmall=CreateFontW(12,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-        g_hOutput=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,0,0,0,0,hWnd,(HMENU)ID_OUTPUT,s_hInst,NULL);
-        SendMessageW(g_hOutput,WM_SETFONT,(WPARAM)g_hFont,TRUE);
+        g_dpi=GetDpiForWindow(hWnd);
+        if(!g_hbrBg) g_hbrBg=CreateSolidBrush(COLOR_BG);
+        if(!g_hbrSurface) g_hbrSurface=CreateSolidBrush(COLOR_SURFACE);
+        CreateGuiFonts();
+        g_hOutput=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,0,0,0,0,hWnd,(HMENU)ID_OUTPUT,s_hInst,NULL);
+        SendMessageW(g_hOutput,WM_SETFONT,(WPARAM)g_hFontOutput,TRUE);
         InitButtons();
-        LogOutput(L"GlobalShutdownHook GUI Control Panel\n");
-        LogOutput(L"==================================\n");
-        LogOutput(L"Click 'Init' to load drivers and start BgSrv.\n\n");
+        LogOutput(L"GlobalShutdownHook GUI Control Panel\r\n");
+        LogOutput(L"==================================\r\n");
+        LogOutput(L"Click 'Init' to load drivers and start BgSrv.\r\n\r\n");
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        g_dpi=HIWORD(wParam);
+        CreateGuiFonts();
+        SendMessageW(g_hOutput,WM_SETFONT,(WPARAM)g_hFontOutput,TRUE);
+        RECT* prc=(RECT*)lParam;
+        SetWindowPos(hWnd,NULL,prc->left,prc->top,prc->right-prc->left,prc->bottom-prc->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        InvalidateRect(hWnd,NULL,TRUE);
         return 0;
     }
     case WM_TIMER: if(wParam==ID_TIMER_MONITOR) { MonitorTick(); return 0; } break;
-    case WM_SIZE: { int w=LOWORD(lParam),h=HIWORD(lParam); int btnAreaH=185; SetWindowPos(g_hOutput,NULL,15,btnAreaH,w-30,h-btnAreaH-10,SWP_NOZORDER); InvalidateRect(hWnd,NULL,TRUE); return 0; }
+    case WM_SIZE: { int w=LOWORD(lParam),h=HIWORD(lParam); int outTop=GetOutputTop(); SetWindowPos(g_hOutput,NULL,Scale(15),outTop,w-2*Scale(15),h-outTop-Scale(10),SWP_NOZORDER); InvalidateRect(hWnd,NULL,TRUE); return 0; }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC hdc=BeginPaint(hWnd,&ps); RECT rc; GetClientRect(hWnd,&rc);
-        HBRUSH hBg=CreateSolidBrush(COLOR_BG); FillRect(hdc,&rc,hBg); DeleteObject(hBg);
+        FillRect(hdc,&rc,g_hbrBg);
         SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,COLOR_SUBTEXT);
         HFONT hOld=(HFONT)SelectObject(hdc,g_hFontSmall);
         const WCHAR* groups[4]={L"CONTROL",L"QUERY",L"MANAGE",L"TEST"};
-        for(int g=0;g<4;g++) { RECT br; GetButtonRect(g*4,&br); TextOutW(hdc,15,br.top-14,groups[g],(int)wcslen(groups[g])); }
+        for(int g=0;g<4;g++) { RECT br; GetButtonRect(g*4,&br); TextOutW(hdc,br.left,br.top-Scale(18),groups[g],(int)wcslen(groups[g])); }
         RECT outRc; GetWindowRect(g_hOutput,&outRc); ScreenToClient(hWnd,(LPPOINT)&outRc);
-        TextOutW(hdc,15,outRc.top-16,L"OUTPUT",6);
+        TextOutW(hdc,Scale(15),outRc.top-Scale(16),L"OUTPUT",6);
         SelectObject(hdc,hOld);
         for(int i=0;i<g_buttonCount;i++) { RECT br; GetButtonRect(i,&br); DrawCustomButton(hdc,&g_buttons[i],&br); }
         EndPaint(hWnd,&ps); return 0;
     }
-    case WM_LBUTTONDOWN: { int x=LOWORD(lParam),y=HIWORD(lParam);
+    case WM_LBUTTONDOWN: { int x=(short)LOWORD(lParam),y=(short)HIWORD(lParam);
         for(int i=0;i<g_buttonCount;i++) { RECT rc; GetButtonRect(i,&rc);
             if(x>=rc.left&&x<=rc.right&&y>=rc.top&&y<=rc.bottom) { g_buttons[i].state=BTN_STATE_PRESSED; InvalidateRect(hWnd,NULL,FALSE); SetCapture(hWnd); return 0; } }
         return 0; }
-    case WM_LBUTTONUP: { ReleaseCapture(); int x=LOWORD(lParam),y=HIWORD(lParam);
+    case WM_LBUTTONUP: { ReleaseCapture(); int x=(short)LOWORD(lParam),y=(short)HIWORD(lParam);
         for(int i=0;i<g_buttonCount;i++) { g_buttons[i].state=BTN_STATE_NORMAL; RECT rc; GetButtonRect(i,&rc);
             if(x>=rc.left&&x<=rc.right&&y>=rc.top&&y<=rc.bottom) HandleButtonClick(g_buttons[i].id,s_hInst); }
         InvalidateRect(hWnd,NULL,FALSE); return 0; }
-    case WM_MOUSEMOVE: { if(wParam&MK_LBUTTON) { int x=LOWORD(lParam),y=HIWORD(lParam);
+    case WM_MOUSEMOVE: {
+        int x=(short)LOWORD(lParam),y=(short)HIWORD(lParam);
+        BOOL pressed=(wParam&MK_LBUTTON)!=0;
+        /* issue #6: real hover highlight (previously hover was never set). */
         for(int i=0;i<g_buttonCount;i++) { RECT rc; GetButtonRect(i,&rc);
             BOOL inside=(x>=rc.left&&x<=rc.right&&y>=rc.top&&y<=rc.bottom);
-            if(inside&&g_buttons[i].state!=BTN_STATE_PRESSED) g_buttons[i].state=BTN_STATE_PRESSED;
-            else if(!inside&&g_buttons[i].state==BTN_STATE_PRESSED) g_buttons[i].state=BTN_STATE_NORMAL; }
-        InvalidateRect(hWnd,NULL,FALSE); } return 0; }
-    case WM_CTLCOLOREDIT: case WM_CTLCOLORSTATIC: { HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_SURFACE); SetTextColor(hdc,COLOR_TEXT); return (LRESULT)CreateSolidBrush(COLOR_SURFACE); }
+            int newState=g_buttons[i].state;
+            if(pressed) newState=inside?BTN_STATE_PRESSED:BTN_STATE_NORMAL;
+            else newState=inside?BTN_STATE_HOVER:BTN_STATE_NORMAL;
+            if(newState!=g_buttons[i].state) { g_buttons[i].state=newState; InvalidateRect(hWnd,&rc,FALSE); }
+        }
+        if(!g_bMouseTracking) {
+            TRACKMOUSEEVENT tme={sizeof(tme),TME_LEAVE,hWnd,0};
+            TrackMouseEvent(&tme); g_bMouseTracking=TRUE;
+        }
+        return 0; }
+    case WM_MOUSELEAVE: {
+        g_bMouseTracking=FALSE;
+        for(int i=0;i<g_buttonCount;i++) if(g_buttons[i].state==BTN_STATE_HOVER) g_buttons[i].state=BTN_STATE_NORMAL;
+        InvalidateRect(hWnd,NULL,FALSE);
+        return 0; }
+    /* issue #6: return cached brushes (previously leaked a brush per message). */
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORSTATIC: { HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_SURFACE); SetTextColor(hdc,COLOR_TEXT); return (LRESULT)g_hbrSurface; }
     case WM_DESTROY: if(g_bMonitoring) KillTimer(hWnd,ID_TIMER_MONITOR); CloseDrivers();
-        if(g_hFont)DeleteObject(g_hFont); if(g_hFontBold)DeleteObject(g_hFontBold); if(g_hFontSmall)DeleteObject(g_hFontSmall);
+        if(g_hFont)DeleteObject(g_hFont); if(g_hFontBold)DeleteObject(g_hFontBold);
+        if(g_hFontSmall)DeleteObject(g_hFontSmall); if(g_hFontOutput)DeleteObject(g_hFontOutput);
         PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hWnd,msg,wParam,lParam);
@@ -576,10 +627,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
     UNREFERENCED_PARAMETER(hPrev); UNREFERENCED_PARAMETER(cmd);
+    /* issue #6: per-monitor DPI awareness (crisp text on high-DPI displays). */
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX icc; icc.dwSize=sizeof(icc); icc.dwICC=ICC_WIN95_CLASSES; InitCommonControlsEx(&icc);
     WNDCLASSW wc={0}; wc.lpfnWndProc=WndProc; wc.hInstance=hInst; wc.lpszClassName=L"GSHGUI";
     wc.hbrBackground=CreateSolidBrush(COLOR_BG); wc.hCursor=LoadCursor(NULL,IDC_ARROW); RegisterClassW(&wc);
-    HWND hWnd=CreateWindowExW(0,L"GSHGUI",L"GlobalShutdownHook Control Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,660,560,NULL,NULL,hInst,NULL);
+    HWND hWnd=CreateWindowExW(0,L"GSHGUI",L"GlobalShutdownHook Control Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,760,640,NULL,NULL,hInst,NULL);
     ShowWindow(hWnd,show); UpdateWindow(hWnd);
     MSG msg; while(GetMessageW(&msg,NULL,0,0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     return (int)msg.wParam;

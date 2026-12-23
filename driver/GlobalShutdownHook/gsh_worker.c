@@ -153,6 +153,16 @@ VOID WorkerThreadRoutine(PVOID Context)
                 DbgPrint("GSH: Hook failed PID=%lu func=%s reason=0x%X\n",
                          PtrToUint(item->Pid), HookGetFunctionName(item->FunctionId), hookStatus);
             }
+            else if (!NT_SUCCESS(hookStatus)) {
+                /* issue #9: benign failures (module not loaded yet, process
+                 * already exiting) must also leave NEED_HOOK, otherwise the
+                 * entry stays pending forever and Inqueue never matches the
+                 * real work queue. No fail-log entry for these. */
+                PGSH_HOOK_ENTRY he = StateFind(item->Pid, item->FunctionId);
+                if (he && he->State == HOOK_STATE_NEED_HOOK) {
+                    StateSetState(he, HOOK_STATE_NONE);
+                }
+            }
 
             ExFreePoolWithTag(item, 'WShG');
         } else {

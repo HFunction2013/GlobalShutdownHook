@@ -223,8 +223,10 @@ NTSTATUS GshDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             status = GshIoctlRmPass(Irp, irpSp);
             break;
         case IOCTL_GSH_SHUTDOWN_NOW:
-            status = GshIoctlShutdownNow(Irp, irpSp);
-            break;
+            /* issue #11: GshIoctlShutdownNow completes the IRP itself before
+             * ZwShutdownSystem; returning directly avoids double-completing
+             * the same IRP in the generic completion path below. */
+            return GshIoctlShutdownNow(Irp, irpSp);
         case IOCTL_GSH_QUERY_LOCK_STATUS:
             status = GshIoctlQueryLockStatus(Irp, irpSp);
             break;
