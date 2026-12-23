@@ -15,9 +15,6 @@
 #include "imports.hpp"
 #include "Auxiliary.h"
 
-/* Exported by ntoskrnl; required for typed handle reference (issue #8). */
-extern "C" NTKERNELAPI POBJECT_TYPE *PsProcessType;
-
 /* ============================================================
  *  全局变量
  * ============================================================ */
@@ -452,8 +449,9 @@ static NTSTATUS NTAPI FakeNtTerminateProcess(HANDLE ProcessHandle, NTSTATUS Exit
         /* issue #8: the handle comes from a user-mode syscall, so it must be
          * referenced with the previous access mode (KernelMode made
          * ObReferenceObjectByHandle fail and the BgSrv check never fired).
-         * PsProcessType is required to validate the handle type. */
-        if (NT_SUCCESS(ObReferenceObjectByHandle(ProcessHandle, PROCESS_QUERY_LIMITED_INFORMATION,
+         * PsProcessType validates the handle type; DesiredAccess 0 skips the
+         * access check so terminate-only handles are matched too. */
+        if (NT_SUCCESS(ObReferenceObjectByHandle(ProcessHandle, 0,
                                                  *PsProcessType, ExGetPreviousMode(),
                                                  (PVOID *)&pProcess, NULL)))
         {
