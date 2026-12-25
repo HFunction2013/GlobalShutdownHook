@@ -67,15 +67,28 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Load and probe test-signed Auxiliary only
+      - name: Load test-signed Auxiliary only
         shell: pwsh
-        run: ./ci/runtime-smoke.ps1 -OnlyDriver Auxiliary -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary"
+        run: ./ci/runtime-smoke.ps1 -OnlyDriver Auxiliary -LoadOnly -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-load"
 
-      - name: Upload Auxiliary runtime evidence
+      - name: Upload Auxiliary load evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-auxiliary-load-issue-12
+          path: runtime-smoke-auxiliary-load/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Probe Auxiliary PPL DKOM and terminate filtering
+        shell: pwsh
+        run: ./ci/aux-probe.ps1 -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe"
+
+      - name: Upload Auxiliary probe evidence
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: runtime-smoke-auxiliary-issue-12
-          path: runtime-smoke-auxiliary/
+          path: runtime-smoke-auxiliary-probe/
           if-no-files-found: error
           retention-days: 30

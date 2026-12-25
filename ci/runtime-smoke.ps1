@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$BinaryDirectory,
     [Parameter(Mandatory = $true)][string]$ResultDirectory,
-    [ValidateSet('GlobalShutdownHook', 'Auxiliary')][string]$OnlyDriver = 'GlobalShutdownHook'
+    [ValidateSet('GlobalShutdownHook', 'Auxiliary')][string]$OnlyDriver = 'GlobalShutdownHook',
+    [switch]$LoadOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -100,11 +101,11 @@ try {
         }
     }
 
-    if ($loadedNames -contains 'Auxiliary') {
+    if (-not $LoadOnly -and $loadedNames -contains 'Auxiliary') {
         Write-Stage 'Starting non-CRITICAL Auxiliary PPL/DKOM/terminate probe'
         $probeExitCode = Invoke-Bounded (Join-Path $BinaryDirectory 'RuntimeProbe.exe') @() 45
     }
-    if ($loadedNames -contains 'GlobalShutdownHook') {
+    if (-not $LoadOnly -and $loadedNames -contains 'GlobalShutdownHook') {
         $clientQuitExitCode = Invoke-Bounded (Join-Path $BinaryDirectory 'ShutdownHookClient.exe') @('quit') 45
         Write-Stage "Client quit exit: $clientQuitExitCode"
     }
@@ -112,8 +113,12 @@ try {
     Write-Stage "HARNESS ERROR: $($_.Exception.Message)"
 } finally {
     Write-Stage 'Cleanup started'
-    foreach ($name in @('GshCiAuxiliary', 'GshCiGlobalShutdownHook')) {
-        Remove-CiService $name
+    if ($LoadOnly) {
+        Write-Stage 'LoadOnly: service intentionally left running for the next CI step'
+    } else {
+        foreach ($name in @('GshCiAuxiliary', 'GshCiGlobalShutdownHook')) {
+            Remove-CiService $name
+        }
     }
     foreach ($storeName in @('Root', 'TrustedPublisher', 'My')) {
         $location = if ($storeName -eq 'My') { 'CurrentUser' } else { 'LocalMachine' }
