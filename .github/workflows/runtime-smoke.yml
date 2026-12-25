@@ -91,16 +91,15 @@ jobs:
       - name: Diagnose Auxiliary unload stage after QUITTING
         shell: pwsh
         timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
+          Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -NoNewWindow
           Start-Sleep -Seconds 3
           & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-stage 2>&1 | Tee-Object "$out/stage-after-3s.txt"
-          if (-not $stop.WaitForExit(15000)) {
-            & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-stage 2>&1 | Tee-Object "$out/stage-after-18s.txt"
-            taskkill.exe /PID $stop.Id /T /F
-          }
+          gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body-file "$out/stage-after-3s.txt"
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()
