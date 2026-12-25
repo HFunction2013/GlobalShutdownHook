@@ -59,6 +59,7 @@ jobs:
         run: ./ci/runtime-smoke.ps1 -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke"
 
       - name: Upload runtime evidence
+        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: runtime-smoke-issue-12
