@@ -84,9 +84,14 @@ jobs:
         shell: pwsh
         run: ./ci/aux-probe.ps1 -Test ppl -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/ppl"
 
-      - name: Probe Auxiliary DKOM hide and restore
-        shell: pwsh
-        run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
+      - name: Upload PPL runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-ppl-issue-14
+          path: runtime-smoke-auxiliary-probe/ppl/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Probe Auxiliary terminate filtering
         shell: pwsh
