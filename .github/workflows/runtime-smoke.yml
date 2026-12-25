@@ -84,27 +84,9 @@ jobs:
         shell: pwsh
         run: ./ci/aux-probe.ps1 -Test ppl -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/ppl"
 
-      - name: Upload PPL runtime evidence
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: runtime-smoke-ppl-issue-14
-          path: runtime-smoke-auxiliary-probe/ppl/
-          if-no-files-found: error
-          retention-days: 30
-
       - name: Probe Auxiliary terminate filtering
         shell: pwsh
         run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
-
-      - name: Upload Auxiliary probe evidence
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: runtime-smoke-auxiliary-issue-12
-          path: runtime-smoke-auxiliary-probe/
-          if-no-files-found: error
-          retention-days: 30
 
       - name: Diagnose Auxiliary unload stage after QUITTING
         shell: pwsh
@@ -120,11 +102,11 @@ jobs:
           }
           sc.exe delete GshCiAuxiliary
 
-      - name: Upload unload diagnostics
+      - name: Upload Auxiliary runtime and unload diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: runtime-smoke-unload-issue-13
-          path: runtime-smoke-auxiliary-probe/unload/
+          name: runtime-smoke-auxiliary-results
+          path: runtime-smoke-auxiliary-probe/
           if-no-files-found: error
           retention-days: 30
