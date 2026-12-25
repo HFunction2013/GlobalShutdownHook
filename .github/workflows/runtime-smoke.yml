@@ -88,9 +88,9 @@ jobs:
         shell: pwsh
         run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
 
-      - name: Probe Auxiliary terminate filtering and unload
+      - name: Probe Auxiliary terminate filtering
         shell: pwsh
-        run: ./ci/aux-probe.ps1 -Test terminate -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
+        run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
 
       - name: Upload Auxiliary probe evidence
         if: always()
@@ -100,3 +100,9 @@ jobs:
           path: runtime-smoke-auxiliary-probe/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Unload Auxiliary after QUITTING was requested
+        shell: pwsh
+        run: |
+          sc.exe stop GshCiAuxiliary
+          sc.exe delete GshCiAuxiliary
