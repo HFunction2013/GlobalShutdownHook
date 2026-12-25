@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   build-and-probe:
@@ -96,11 +97,17 @@ jobs:
         run: |
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
+          function Mark([string]$Text) {
+            $Text | Tee-Object -FilePath "$out/markers.txt" -Append
+            gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body $Text
+          }
+          Mark 'Diagnostic: before registry key creation'
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
+          Mark 'Diagnostic: before starting asynchronous sc stop'
           Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -NoNewWindow
-          Start-Sleep -Seconds 3
-          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object "$out/stage-after-3s.txt"
-          gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body-file "$out/stage-after-3s.txt"
+          Mark 'Diagnostic: asynchronous sc stop process started'
+          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object "$out/stage-immediate.txt"
+          Mark 'Diagnostic: registry query returned'
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()
