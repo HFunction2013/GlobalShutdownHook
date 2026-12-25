@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$BinaryDirectory,
-    [Parameter(Mandatory = $true)][string]$ResultDirectory
+    [Parameter(Mandatory = $true)][string]$ResultDirectory,
+    [ValidateSet('GlobalShutdownHook', 'Auxiliary')][string]$OnlyDriver = 'GlobalShutdownHook'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,7 +72,7 @@ foreach ($storeName in @('Root', 'TrustedPublisher')) {
 }
 
 try {
-    foreach ($driverName in @('GlobalShutdownHook', 'Auxiliary')) {
+    foreach ($driverName in @($OnlyDriver)) {
         Write-Stage "Preparing $driverName"
         $serviceName = "GshCi$driverName"
         $driverPath = Join-Path $BinaryDirectory "$driverName.sys"

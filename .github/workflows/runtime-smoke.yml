@@ -54,15 +54,28 @@ jobs:
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           cl /nologo /W4 /EHsc ci\runtime-probe.cpp /Fe:bin\x64\Release\RuntimeProbe.exe
 
-      - name: Test-sign CI drivers and attempt bounded runtime checks
+      - name: Load and query test-signed GSH only
         shell: pwsh
-        run: ./ci/runtime-smoke.ps1 -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke"
+        run: ./ci/runtime-smoke.ps1 -OnlyDriver GlobalShutdownHook -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-gsh"
 
-      - name: Upload runtime evidence
+      - name: Upload GSH runtime evidence
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: runtime-smoke-issue-12
-          path: runtime-smoke/
+          name: runtime-smoke-gsh-issue-12
+          path: runtime-smoke-gsh/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Load and probe test-signed Auxiliary only
+        shell: pwsh
+        run: ./ci/runtime-smoke.ps1 -OnlyDriver Auxiliary -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary"
+
+      - name: Upload Auxiliary runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-auxiliary-issue-12
+          path: runtime-smoke-auxiliary/
           if-no-files-found: error
           retention-days: 30
