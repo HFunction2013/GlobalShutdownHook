@@ -7,7 +7,9 @@ namespace KHook
         InfinityCallbackPtr m_InfinityCallback = nullptr;
         unsigned long m_BuildNumber = 0;
         void* m_SystemCallTable = nullptr;
-        bool m_DetectThreadStatus = true;
+        volatile bool m_DetectThreadStatus = true;
+        volatile bool m_Stopping = false;
+        volatile LONG m_ActiveCallbacks = 0;
         void* m_EtwpDebuggerData = nullptr;
         void* m_CkclWmiLoggerContext = nullptr;
         void** m_EtwpDebuggerDataSilo = nullptr;
@@ -86,10 +88,28 @@ namespace KHook
         }
 
         // 我们的替换函数,针对的是从Win7到Win10 1909的系统
+        bool EnterHookCallback()
+        {
+                if (m_Stopping) return false;
+                InterlockedIncrement(&m_ActiveCallbacks);
+                if (m_Stopping)
+                {
+                        InterlockedDecrement(&m_ActiveCallbacks);
+                        return false;
+                }
+                return true;
+        }
+
+        void LeaveHookCallback()
+        {
+                InterlockedDecrement(&m_ActiveCallbacks);
+        }
+
         unsigned long long SelfGetCpuClock()
         {
                 // 放过内核模式的调用
                 if (ExGetPreviousMode() == KernelMode) return __rdtsc();
+                if (!EnterHookCallback()) return __rdtsc();
 
                 // 拿到当前线程
                 PKTHREAD pCurrentThread = (PKTHREAD)__readgsqword(0x188);
@@ -160,6 +180,7 @@ namespace KHook
                         // 跳出循环
                         break;
                 }
+                LeaveHookCallback();
 
                 // 调用原函数
                 return __rdtsc();
@@ -168,6 +189,7 @@ namespace KHook
         // 我们的替换函数,针对的是Win 1919往上的系统
         EXTERN_C __int64 FakeHvlGetQpcBias()
         {
+                if (!EnterHookCallback()) return 0;
                 // 我们的过滤函数
                 SelfGetCpuClock();
 
@@ -175,8 +197,11 @@ namespace KHook
                  //物理机上 HvlpReferenceTscPage指针值为空
                 if (*((unsigned long long*)m_HvlpReferenceTscPage) != 0)
                 {
-                        return *((unsigned long long*)(*((unsigned long long*)m_HvlpReferenceTscPage)) + 3);
+                        __int64 result = *((unsigned long long*)(*((unsigned long long*)m_HvlpReferenceTscPage)) + 3);
+                        LeaveHookCallback();
+                        return result;
                 }
+                LeaveHookCallback();
                 return 0;
         }
 
@@ -503,6 +528,7 @@ namespace KHook
 
         bool Start()
         {
+                m_Stopping = false;
                 if (!m_InfinityCallback) return false;
 
                 // 无效指针
@@ -599,6 +625,7 @@ namespace KHook
                         else
                         {
                                 ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, NULL, KernelMode, (PVOID*)&m_DetectThreadObject, NULL);
+                                ZwClose(hThread);
                                 DbgPrintEx(0, 0, "[%s] Detect Routine Thread ID Is %d \n", __FUNCTION__, (int)m_ClientId.UniqueThread);
                                 DbgPrintEx(0, 0, "[%s] Detect Routine Thread Object Is %p \n", __FUNCTION__, m_DetectThreadObject);
                         }
@@ -622,6 +649,7 @@ namespace KHook
         bool Stop()
         {
                 RecordStopStage(1);
+                m_Stopping = true;
                 // 停止检测线程
                 m_DetectThreadStatus = false;
 
@@ -713,6 +741,16 @@ namespace KHook
                         RecordStopStage(6);
                         DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
                 }
+
+                /* No timer-based delay: restored performance-counter state may
+                 * make KeDelayExecutionThread unreliable. New callbacks are
+                 * rejected above, so the remaining finite callbacks drain. */
+                RecordStopStage(7);
+                while (InterlockedCompareExchange(&m_ActiveCallbacks, 0, 0) != 0)
+                {
+                        YieldProcessor();
+                }
+                RecordStopStage(8);
 
                 if (bResult)
                 {

@@ -300,80 +300,251 @@ static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
 
 static LONG g_OffsetActiveProcessLinks = -1; /* resolved from PsGetProcessId */
 
-/* 保存被隐藏进程的原始链表指针，用于恢复 */
-static LIST_ENTRY g_HiddenProcessLinks;
-static HANDLE g_HiddenPid = NULL;
-static bool g_bProcessHidden = false;
+typedef struct _AUX_HIDDEN_PROCESS
+{
+    struct _AUX_HIDDEN_PROCESS* Next;
+    PEPROCESS Process;             /* referenced until the record is removed */
+    HANDLE Pid;
+    LIST_ENTRY SavedLinks;
+    BOOLEAN Hidden;
+} AUX_HIDDEN_PROCESS, *PAUX_HIDDEN_PROCESS;
+
+static ERESOURCE g_HiddenProcessesResource;
+static PAUX_HIDDEN_PROCESS g_HiddenProcesses = NULL;
+static BOOLEAN g_HiddenProcessesInitialized = FALSE;
+static volatile BOOLEAN g_HidingShuttingDown = FALSE;
+
+static VOID AuxLockHiddenProcesses(VOID)
+{
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&g_HiddenProcessesResource, TRUE);
+}
+
+static VOID AuxUnlockHiddenProcesses(VOID)
+{
+    ExReleaseResourceLite(&g_HiddenProcessesResource);
+    KeLeaveCriticalRegion();
+}
+
+/* Process-exit notification keeps every saved neighbor live and visible.
+ * Restore uses only validated records protected by g_HiddenProcessesResource. */
+static VOID AuxRestoreHiddenRecordLocked(PAUX_HIDDEN_PROCESS Record)
+{
+    PLIST_ENTRY List;
+    if (!Record->Hidden)
+        return;
+
+    List = (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
+    List->Flink = Record->SavedLinks.Flink;
+    List->Blink = Record->SavedLinks.Blink;
+    Record->SavedLinks.Flink->Blink = List;
+    Record->SavedLinks.Blink->Flink = List;
+    Record->Hidden = FALSE;
+}
+
+static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
+{
+    PLIST_ENTRY ExitingLinks;
+    PAUX_HIDDEN_PROCESS Record;
+    PAUX_HIDDEN_PROCESS ExitingRecord = NULL;
+    PAUX_HIDDEN_PROCESS* Link;
+    UNREFERENCED_PARAMETER(ParentId);
+
+    if (Create || !g_HiddenProcessesInitialized || g_OffsetActiveProcessLinks < 0)
+        return;
+
+    AuxLockHiddenProcesses();
+    ExitingLinks = (PLIST_ENTRY)((PUCHAR)IoGetCurrentProcess() + g_OffsetActiveProcessLinks);
+
+    /* Restore an exiting target before the kernel dismantles its list entry. */
+    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+    {
+        if (Record->Pid == ProcessId)
+        {
+            AuxRestoreHiddenRecordLocked(Record);
+            break;
+        }
+    }
+
+    /* Saved neighbors must remain visible, live list nodes. Redirect records
+     * around this exiting node before the kernel removes it. */
+    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+    {
+        if (!Record->Hidden || Record->Pid == ProcessId)
+            continue;
+        if (Record->SavedLinks.Flink == ExitingLinks)
+            Record->SavedLinks.Flink = ExitingLinks->Flink;
+        if (Record->SavedLinks.Blink == ExitingLinks)
+            Record->SavedLinks.Blink = ExitingLinks->Blink;
+    }
+
+    Link = &g_HiddenProcesses;
+    while (*Link)
+    {
+        if ((*Link)->Pid == ProcessId)
+        {
+            ExitingRecord = *Link;
+            *Link = ExitingRecord->Next;
+            break;
+        }
+        Link = &(*Link)->Next;
+    }
+    AuxUnlockHiddenProcesses();
+
+    if (ExitingRecord)
+    {
+        ObDereferenceObject(ExitingRecord->Process);
+        ExFreePoolWithTag(ExitingRecord, 'AuxH');
+    }
+}
 
 static NTSTATUS AuxHideProcess(HANDLE pid)
 {
-    if (g_bProcessHidden)
-        return STATUS_SUCCESS;
+    PAUX_HIDDEN_PROCESS Record;
+    PAUX_HIDDEN_PROCESS NewRecord = NULL;
+    PEPROCESS Process = NULL;
+    PLIST_ENTRY List;
+    NTSTATUS status = STATUS_SUCCESS;
 
+    if (!pid || !g_HiddenProcessesInitialized)
+        return STATUS_INVALID_PARAMETER;
+    if (g_HidingShuttingDown)
+        return STATUS_DEVICE_NOT_READY;
     if (g_OffsetActiveProcessLinks < 0)
         g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
     if (g_OffsetActiveProcessLinks < 0)
-    {
-        DbgPrintEx(0, 0, "[Auxiliary] HideProcess: cannot resolve ActiveProcessLinks offset\n");
         return STATUS_NOT_SUPPORTED;
+
+    AuxLockHiddenProcesses();
+    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+    {
+        if (Record->Pid == pid)
+            break;
+    }
+    if (Record && Record->Hidden)
+        goto Exit;
+
+    if (!Record)
+    {
+        status = PsLookupProcessByProcessId(pid, &Process);
+        if (!NT_SUCCESS(status))
+            goto Exit;
+        NewRecord = (PAUX_HIDDEN_PROCESS)ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(*NewRecord), 'AuxH');
+        if (!NewRecord)
+        {
+            ObDereferenceObject(Process);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Exit;
+        }
+        RtlZeroMemory(NewRecord, sizeof(*NewRecord));
+        NewRecord->Process = Process;
+        NewRecord->Pid = pid;
+        Record = NewRecord;
     }
 
-    PEPROCESS pEProcess = NULL;
-    NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
-    if (!NT_SUCCESS(status))
-        return status;
+    List = (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
+    if (!List->Flink || !List->Blink || List->Flink == List || List->Blink == List ||
+        List->Flink->Blink != List || List->Blink->Flink != List)
+    {
+        status = STATUS_PROCESS_IS_TERMINATING;
+        goto Exit;
+    }
 
-    PUCHAR pProc = (PUCHAR)pEProcess;
-    PLIST_ENTRY pList = (PLIST_ENTRY)(pProc + g_OffsetActiveProcessLinks);
+    /* Existing records must not retain a neighbor that is about to become
+     * hidden. Redirect them to this target's currently visible neighbors. */
+    for (PAUX_HIDDEN_PROCESS Existing = g_HiddenProcesses; Existing; Existing = Existing->Next)
+    {
+        if (!Existing->Hidden || Existing == Record)
+            continue;
+        if (Existing->SavedLinks.Flink == List)
+            Existing->SavedLinks.Flink = List->Flink;
+        if (Existing->SavedLinks.Blink == List)
+            Existing->SavedLinks.Blink = List->Blink;
+    }
 
-    /* 保存原始前后指针 */
-    g_HiddenProcessLinks.Flink = pList->Flink;
-    g_HiddenProcessLinks.Blink = pList->Blink;
-    g_HiddenPid = pid;
+    Record->SavedLinks.Flink = List->Flink;
+    Record->SavedLinks.Blink = List->Blink;
+    List->Blink->Flink = List->Flink;
+    List->Flink->Blink = List->Blink;
+    List->Flink = List;
+    List->Blink = List;
+    Record->Hidden = TRUE;
+    if (NewRecord)
+    {
+        NewRecord->Next = g_HiddenProcesses;
+        g_HiddenProcesses = NewRecord;
+        NewRecord = NULL;
+    }
 
-    /* 从链表摘除：前一个的Flink指向后一个，后一个的Blink指向前一个 */
-    pList->Blink->Flink = pList->Flink;
-    pList->Flink->Blink = pList->Blink;
-
-    /* 自引用，防止被误遍历 */
-    pList->Flink = pList;
-    pList->Blink = pList;
-
-    g_bProcessHidden = true;
-    ObDereferenceObject(pEProcess);
-    DbgPrintEx(0, 0, "[Auxiliary] HideProcess PID=%p at offset=%ld\n", pid, g_OffsetActiveProcessLinks);
-    return STATUS_SUCCESS;
+Exit:
+    AuxUnlockHiddenProcesses();
+    if (NewRecord)
+    {
+        ObDereferenceObject(NewRecord->Process);
+        ExFreePoolWithTag(NewRecord, 'AuxH');
+    }
+    return status;
 }
 
 static NTSTATUS AuxUnhideProcess(HANDLE pid)
 {
-    if (!g_bProcessHidden || g_HiddenPid != pid)
-        return STATUS_SUCCESS;
+    PAUX_HIDDEN_PROCESS* Link;
+    PAUX_HIDDEN_PROCESS Removed = NULL;
 
-    if (g_OffsetActiveProcessLinks < 0)
-        g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
-    if (g_OffsetActiveProcessLinks < 0)
-        return STATUS_NOT_SUPPORTED;
+    if (!pid || !g_HiddenProcessesInitialized)
+        return STATUS_INVALID_PARAMETER;
+    if (g_HidingShuttingDown)
+        return STATUS_DEVICE_NOT_READY;
 
-    PEPROCESS pEProcess = NULL;
-    NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
-    if (!NT_SUCCESS(status))
-        return status;
+    AuxLockHiddenProcesses();
+    Link = &g_HiddenProcesses;
+    while (*Link)
+    {
+        if ((*Link)->Pid == pid)
+        {
+            Removed = *Link;
+            AuxRestoreHiddenRecordLocked(Removed);
+            *Link = Removed->Next;
+            break;
+        }
+        Link = &(*Link)->Next;
+    }
+    AuxUnlockHiddenProcesses();
 
-    PUCHAR pProc = (PUCHAR)pEProcess;
-    PLIST_ENTRY pList = (PLIST_ENTRY)(pProc + g_OffsetActiveProcessLinks);
+    if (Removed)
+    {
+        ObDereferenceObject(Removed->Process);
+        ExFreePoolWithTag(Removed, 'AuxH');
+    }
+    return STATUS_SUCCESS; /* idempotent, including an already-exited target */
+}
 
-    /* 恢复到原始位置 */
-    pList->Flink = g_HiddenProcessLinks.Flink;
-    pList->Blink = g_HiddenProcessLinks.Blink;
-    g_HiddenProcessLinks.Flink->Blink = pList;
-    g_HiddenProcessLinks.Blink->Flink = pList;
+static VOID AuxShutdownProcessHiding(VOID)
+{
+    PAUX_HIDDEN_PROCESS Records;
+    PAUX_HIDDEN_PROCESS Record;
+    if (!g_HiddenProcessesInitialized)
+        return;
 
-    g_bProcessHidden = false;
-    g_HiddenPid = NULL;
-    ObDereferenceObject(pEProcess);
-    DbgPrintEx(0, 0, "[Auxiliary] UnhideProcess PID=%p\n", pid);
-    return STATUS_SUCCESS;
+    g_HidingShuttingDown = TRUE;
+    AuxLockHiddenProcesses();
+    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+        AuxRestoreHiddenRecordLocked(Record);
+    Records = g_HiddenProcesses;
+    g_HiddenProcesses = NULL;
+    AuxUnlockHiddenProcesses();
+
+    PsSetCreateProcessNotifyRoutine(AuxProcessNotify, TRUE);
+    while (Records)
+    {
+        Record = Records;
+        Records = Records->Next;
+        ObDereferenceObject(Record->Process);
+        ExFreePoolWithTag(Record, 'AuxH');
+    }
+    ExDeleteResourceLite(&g_HiddenProcessesResource);
+    g_HiddenProcessesInitialized = FALSE;
 }
 
 static NTSTATUS NTAPI FakeNtUnloadDriver(PUNICODE_STRING DriverServiceName)
@@ -783,6 +954,9 @@ VOID DriverUnload(PDRIVER_OBJECT driver)
     RecordUnloadStage(1);
     DbgPrintEx(0, 0, "[Auxiliary] Unloading Auxiliary.sys\n");
 
+    /* Restore hidden processes before unregistering their exit callback. */
+    AuxShutdownProcessHiding();
+
     /* 停止 InfinityHook */
     KHook::Stop();
     RecordUnloadStage(2);
@@ -791,13 +965,9 @@ VOID DriverUnload(PDRIVER_OBJECT driver)
      * GetCpuClock 恢复后，已进入回调的 CPU 可能仍在执行 InfinityCallback。
      * 等待 10s 确保所有并发实例退出。
      */
-    {
-        LARGE_INTEGER delay;
-        delay.QuadPart = -500 * 10000 * 20; /* 10s，确保所有 CPU 退出回调 */
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
+    /* KHook::Stop drains active callbacks without using a timer delay. */
     RecordUnloadStage(3);
-    DbgPrintEx(0, 0, "[Auxiliary] Waited 10s for all CPUs to exit hook callback\n");
+    DbgPrintEx(0, 0, "[Auxiliary] Active hook callbacks drained\n");
 
     /* 删除符号链接和设备对象 */
     if (g_DosDeviceName.Buffer)
@@ -865,33 +1035,44 @@ DriverEntry(
 
     DbgPrintEx(0, 0, "[Auxiliary] Auxiliary.sys loaded, initializing InfinityHook...\n");
 
+    status = ExInitializeResourceLite(&g_HiddenProcessesResource);
+    if (!NT_SUCCESS(status))
+        goto InitializationFailed;
+    g_HiddenProcessesInitialized = TRUE;
+    status = PsSetCreateProcessNotifyRoutine(AuxProcessNotify, FALSE);
+    if (!NT_SUCCESS(status))
+        goto InitializationFailed;
+
     /* 直接在 DriverEntry 中初始化并启动 KHook，不需要单独的 IOCTL */
     if (!GetSyscallAddresses())
     {
         DbgPrintEx(0, 0, "[Auxiliary] GetSyscallAddresses failed\n");
-        IoDeleteSymbolicLink(&g_DosDeviceName);
-        IoDeleteDevice(g_DeviceObject);
-        return STATUS_NOT_FOUND;
+        status = STATUS_NOT_FOUND;
+        goto InitializationFailed;
     }
 
     if (!KHook::Initialize(InfinityCallback))
     {
         DbgPrintEx(0, 0, "[Auxiliary] KHook::Initialize failed\n");
-        IoDeleteSymbolicLink(&g_DosDeviceName);
-        IoDeleteDevice(g_DeviceObject);
-        return STATUS_UNSUCCESSFUL;
+        status = STATUS_UNSUCCESSFUL;
+        goto InitializationFailed;
     }
 
     if (!KHook::Start())
     {
         DbgPrintEx(0, 0, "[Auxiliary] KHook::Start failed\n");
         KHook::Stop();
-        IoDeleteSymbolicLink(&g_DosDeviceName);
-        IoDeleteDevice(g_DeviceObject);
-        return STATUS_UNSUCCESSFUL;
+        status = STATUS_UNSUCCESSFUL;
+        goto InitializationFailed;
     }
 
     DbgPrintEx(0, 0, "[Auxiliary] InfinityHook started successfully\n");
 
     return STATUS_SUCCESS;
+
+InitializationFailed:
+    AuxShutdownProcessHiding();
+    IoDeleteSymbolicLink(&g_DosDeviceName);
+    IoDeleteDevice(g_DeviceObject);
+    return status;
 }

@@ -85,6 +85,11 @@ jobs:
         shell: pwsh
         run: ./ci/aux-probe.ps1 -Test ppl -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/ppl"
 
+      - name: Probe repeated DKOM hide, restore, and process exits
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
+
       - name: Probe Auxiliary terminate filtering
         shell: pwsh
         run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
@@ -101,13 +106,23 @@ jobs:
             $Text | Tee-Object -FilePath "$out/markers.txt" -Append
             gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body $Text
           }
-          Mark 'Diagnostic: before registry key creation'
+          Mark 'Unload validation: starting sc stop with callback rundown'
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
-          Mark 'Diagnostic: before starting asynchronous sc stop'
-          Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -NoNewWindow
-          Mark 'Diagnostic: asynchronous sc stop process started'
-          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object "$out/stage-immediate.txt"
-          Mark 'Diagnostic: registry query returned'
+          $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
+          if (-not $stop.WaitForExit(30000)) {
+            reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object "$out/stage-timeout.txt"
+            Mark 'Unload validation: sc stop did not exit within 30 seconds'
+            throw 'Auxiliary unload timed out'
+          }
+          $stop.WaitForExit()
+          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object "$out/stage-final.txt"
+          sc.exe query GshCiAuxiliary 2>&1 | Tee-Object "$out/service-final.txt"
+          Mark "Unload validation: sc stop exited with code $($stop.ExitCode)"
+          if ($stop.ExitCode -ne 0) { throw "sc stop failed: $($stop.ExitCode)" }
+          $delete = Start-Process sc.exe -ArgumentList 'delete','GshCiAuxiliary' -RedirectStandardOutput "$out/delete.stdout.txt" -RedirectStandardError "$out/delete.stderr.txt" -PassThru -NoNewWindow
+          if (-not $delete.WaitForExit(15000)) { throw 'sc delete timed out' }
+          $delete.WaitForExit()
+          Mark "Unload validation: sc delete exited with code $($delete.ExitCode)"
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()

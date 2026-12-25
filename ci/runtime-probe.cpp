@@ -87,18 +87,81 @@ int main(int argc, char** argv) {
 
     if (doDkom) {
     AUX_HIDE_INPUT hide = { (HANDLE)(ULONG_PTR)pid };
-    bool hideRequest = SendAux(IOCTL_AUX_HIDE_PROCESS, &hide, sizeof(hide));
-    bool hidden = hideRequest && !IsProcessVisible(pid);
-    std::printf("DKOM hidden from snapshot: %s\n", hidden ? "PASS" : "FAIL");
-    if (!hidden) ++failures;
-    bool unhideRequest = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &hide, sizeof(hide));
-    bool restored = unhideRequest && IsProcessVisible(pid);
-    std::printf("DKOM restored to snapshot: %s\n", restored ? "PASS" : "FAIL");
-    if (!restored) ++failures;
+    for (int iteration = 0; iteration < 5; ++iteration) {
+        bool hideRequest = SendAux(IOCTL_AUX_HIDE_PROCESS, &hide, sizeof(hide));
+        bool hidden = hideRequest && !IsProcessVisible(pid);
+        bool unhideRequest = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &hide, sizeof(hide));
+        bool restored = unhideRequest && IsProcessVisible(pid);
+        std::printf("DKOM iteration %d: hide=%s restore=%s\n", iteration + 1,
+                    hidden ? "PASS" : "FAIL", restored ? "PASS" : "FAIL");
+        if (!hidden || !restored) ++failures;
+    }
+
+    // Keep a target hidden while unrelated processes exit, then restore it.
+    STARTUPINFOW dkomSi = {};
+    dkomSi.cb = sizeof(dkomSi);
+    PROCESS_INFORMATION dkomPi = {};
+    WCHAR dkomCommand[] = L"cmd.exe /c ping -n 30 127.0.0.1 >nul";
+    if (CreateProcessW(nullptr, dkomCommand, nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &dkomSi, &dkomPi)) {
+        CloseHandle(dkomPi.hThread);
+        AUX_HIDE_INPUT child = { (HANDLE)(ULONG_PTR)dkomPi.dwProcessId };
+        bool childHidden = SendAux(IOCTL_AUX_HIDE_PROCESS, &child, sizeof(child)) &&
+                           !IsProcessVisible(dkomPi.dwProcessId);
+        for (int iteration = 0; iteration < 5; ++iteration) {
+            STARTUPINFOW exitSi = {};
+            exitSi.cb = sizeof(exitSi);
+            PROCESS_INFORMATION exitPi = {};
+            WCHAR exitCommand[] = L"cmd.exe /c exit";
+            if (CreateProcessW(nullptr, exitCommand, nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &exitSi, &exitPi)) {
+                CloseHandle(exitPi.hThread);
+                WaitForSingleObject(exitPi.hProcess, 5000);
+                CloseHandle(exitPi.hProcess);
+            }
+        }
+        bool childRestored = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &child, sizeof(child)) &&
+                             IsProcessVisible(dkomPi.dwProcessId);
+        std::printf("DKOM neighbor exits: hide=%s restore=%s\n",
+                    childHidden ? "PASS" : "FAIL", childRestored ? "PASS" : "FAIL");
+        if (!childHidden || !childRestored) ++failures;
+        TerminateProcess(dkomPi.hProcess, 1);
+        WaitForSingleObject(dkomPi.hProcess, 5000);
+        CloseHandle(dkomPi.hProcess);
+    } else {
+        std::printf("DKOM neighbor test child creation failed: %lu\n", GetLastError());
+        ++failures;
+    }
+
+    // Exiting while hidden must restore the target before list teardown.
+    STARTUPINFOW exitTargetSi = {};
+    exitTargetSi.cb = sizeof(exitTargetSi);
+    PROCESS_INFORMATION exitTargetPi = {};
+    WCHAR exitTargetCommand[] = L"cmd.exe /c ping -n 30 127.0.0.1 >nul";
+    if (CreateProcessW(nullptr, exitTargetCommand, nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &exitTargetSi, &exitTargetPi)) {
+        CloseHandle(exitTargetPi.hThread);
+        AUX_HIDE_INPUT child = { (HANDLE)(ULONG_PTR)exitTargetPi.dwProcessId };
+        bool childHidden = SendAux(IOCTL_AUX_HIDE_PROCESS, &child, sizeof(child)) &&
+                           !IsProcessVisible(exitTargetPi.dwProcessId);
+        TerminateProcess(exitTargetPi.hProcess, 1);
+        DWORD waitResult = WaitForSingleObject(exitTargetPi.hProcess, 5000);
+        CloseHandle(exitTargetPi.hProcess);
+        bool finalHide = SendAux(IOCTL_AUX_HIDE_PROCESS, &hide, sizeof(hide)) &&
+                         !IsProcessVisible(pid);
+        bool finalRestore = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &hide, sizeof(hide)) &&
+                            IsProcessVisible(pid);
+        std::printf("DKOM hidden-target exit: hide=%s wait=%s subsequent-list=%s\n",
+                    childHidden ? "PASS" : "FAIL", waitResult == WAIT_OBJECT_0 ? "PASS" : "FAIL",
+                    finalHide && finalRestore ? "PASS" : "FAIL");
+        if (!childHidden || waitResult != WAIT_OBJECT_0 || !finalHide || !finalRestore) ++failures;
+    } else {
+        std::printf("DKOM hidden-target child creation failed: %lu\n", GetLastError());
+        ++failures;
+    }
     }
 
     if (doTerminate) {
-    // Use a disposable non-critical child as the registered BgSrv stand-in.
     // Use a disposable non-critical child as the registered BgSrv stand-in.
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
