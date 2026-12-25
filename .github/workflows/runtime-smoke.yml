@@ -1,6 +1,8 @@
 name: Runtime smoke (isolated)
 
 on:
+  push:
+    branches: [ci/runtime-smoke-12]
   workflow_dispatch:
 
 permissions:
