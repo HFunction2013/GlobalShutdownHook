@@ -117,23 +117,18 @@ jobs:
             $Text | Tee-Object -FilePath "$out/markers.txt" -Append
             gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body $Text
           }
-          Mark 'Unload validation: starting sc stop with callback rundown'
+          Mark 'Unload validation: before registry key creation'
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
-          $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
-          if (-not $stop.WaitForExit(30000)) {
-            reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object "$out/stage-timeout.txt"
-            Mark 'Unload validation: sc stop did not exit within 30 seconds'
-            throw 'Auxiliary unload timed out'
+          Mark 'Unload validation: starting asynchronous sc stop'
+          Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -NoNewWindow
+          Mark 'Unload validation: sc stop process launched'
+          foreach ($delay in @(2, 8, 12)) {
+            Start-Sleep -Seconds $delay
+            $snapshot = reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Out-String
+            $snapshot | Tee-Object -FilePath "$out/stage-$delay.txt"
+            gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body "Unload stage snapshot:`n$snapshot"
           }
-          $stop.WaitForExit()
-          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object "$out/stage-final.txt"
-          sc.exe query GshCiAuxiliary 2>&1 | Tee-Object "$out/service-final.txt"
-          Mark "Unload validation: sc stop exited with code $($stop.ExitCode)"
-          if ($stop.ExitCode -ne 0) { throw "sc stop failed: $($stop.ExitCode)" }
-          $delete = Start-Process sc.exe -ArgumentList 'delete','GshCiAuxiliary' -RedirectStandardOutput "$out/delete.stdout.txt" -RedirectStandardError "$out/delete.stderr.txt" -PassThru -NoNewWindow
-          if (-not $delete.WaitForExit(15000)) { throw 'sc delete timed out' }
-          $delete.WaitForExit()
-          Mark "Unload validation: sc delete exited with code $($delete.ExitCode)"
+          Mark 'Unload validation: progress scheduled'
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()

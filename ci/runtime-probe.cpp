@@ -89,10 +89,15 @@ int main(int argc, char** argv) {
     if (doDkom) {
     AUX_HIDE_INPUT hide = { (HANDLE)(ULONG_PTR)pid };
     for (int iteration = 0; iteration < 5; ++iteration) {
+        std::printf("DKOM iteration %d: before hide IOCTL\n", iteration + 1);
         bool hideRequest = SendAux(IOCTL_AUX_HIDE_PROCESS, &hide, sizeof(hide));
+        std::printf("DKOM iteration %d: hide IOCTL returned %d; before snapshot\n", iteration + 1, hideRequest);
         bool hidden = hideRequest && !IsProcessVisible(pid);
+        std::printf("DKOM iteration %d: hidden snapshot returned %d; before unhide IOCTL\n", iteration + 1, hidden);
         bool unhideRequest = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &hide, sizeof(hide));
+        std::printf("DKOM iteration %d: unhide IOCTL returned %d; before snapshot\n", iteration + 1, unhideRequest);
         bool restored = unhideRequest && IsProcessVisible(pid);
+        std::printf("DKOM iteration %d: restored snapshot returned %d\n", iteration + 1, restored);
         std::printf("DKOM iteration %d: hide=%s restore=%s\n", iteration + 1,
                     hidden ? "PASS" : "FAIL", restored ? "PASS" : "FAIL");
         if (!hidden || !restored) ++failures;

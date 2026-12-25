@@ -376,8 +376,14 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     {
         if (!Record->Hidden || Record->Pid == ProcessId)
             continue;
+        PLIST_ENTRY HiddenLinks =
+            (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
         if (Record->SavedLinks.Blink == ExitingLinks)
             Record->SavedLinks.Blink = ExitingLinks->Blink;
+        if (HiddenLinks->Flink == ExitingLinks)
+            HiddenLinks->Flink = ExitingLinks->Flink;
+        if (HiddenLinks->Blink == ExitingLinks)
+            HiddenLinks->Blink = ExitingLinks->Blink;
     }
 
     Link = &g_HiddenProcesses;
@@ -459,16 +465,23 @@ static NTSTATUS AuxHideProcess(HANDLE pid)
     {
         if (!Existing->Hidden || Existing == Record)
             continue;
+        PLIST_ENTRY ExistingLinks =
+            (PLIST_ENTRY)((PUCHAR)Existing->Process + g_OffsetActiveProcessLinks);
         if (Existing->SavedLinks.Blink == List)
             Existing->SavedLinks.Blink = List->Blink;
+        if (ExistingLinks->Flink == List)
+            ExistingLinks->Flink = List->Flink;
+        if (ExistingLinks->Blink == List)
+            ExistingLinks->Blink = List->Blink;
     }
 
     Record->SavedLinks.Flink = List->Flink;
     Record->SavedLinks.Blink = List->Blink;
     List->Blink->Flink = List->Flink;
     List->Flink->Blink = List->Blink;
-    List->Flink = List;
-    List->Blink = List;
+    /* Keep the removed node's original links intact. An enumerator that
+     * already acquired this node must be able to advance past it; self-links
+     * would trap that enumerator on this process forever. */
     Record->Hidden = TRUE;
     if (NewRecord)
     {
