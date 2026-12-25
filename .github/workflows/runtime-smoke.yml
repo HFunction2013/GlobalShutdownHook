@@ -11,6 +11,11 @@ permissions:
 
 jobs:
   build-and-probe:
+    name: ${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [unload, dkom]
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
@@ -56,11 +61,12 @@ jobs:
           cl /nologo /W4 /EHsc ci\runtime-probe.cpp /Fe:bin\x64\Release\RuntimeProbe.exe
 
       - name: Load and query test-signed GSH only
+        if: matrix.scenario == 'unload'
         shell: pwsh
         run: ./ci/runtime-smoke.ps1 -OnlyDriver GlobalShutdownHook -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-gsh"
 
       - name: Upload GSH runtime evidence
-        if: always()
+        if: always() && matrix.scenario == 'unload'
         uses: actions/upload-artifact@v6
         with:
           name: runtime-smoke-gsh-issue-12
@@ -76,7 +82,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: runtime-smoke-auxiliary-load-issue-12
+          name: runtime-smoke-auxiliary-load-issue-12-${{ matrix.scenario }}
           path: runtime-smoke-auxiliary-load/
           if-no-files-found: error
           retention-days: 30
@@ -86,15 +92,20 @@ jobs:
         run: ./ci/aux-probe.ps1 -Test ppl -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/ppl"
 
       - name: Probe repeated DKOM hide, restore, and process exits
+        if: matrix.scenario == 'dkom'
         shell: pwsh
         timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
 
       - name: Probe Auxiliary terminate filtering
+        if: matrix.scenario == 'unload'
         shell: pwsh
         run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
 
       - name: Diagnose Auxiliary unload stage after QUITTING
+        if: matrix.scenario == 'unload'
         shell: pwsh
         timeout-minutes: 2
         env:
@@ -128,7 +139,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: runtime-smoke-auxiliary-results
+          name: runtime-smoke-auxiliary-results-${{ matrix.scenario }}
           path: runtime-smoke-auxiliary-probe/
           if-no-files-found: error
           retention-days: 30

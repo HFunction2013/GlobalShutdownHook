@@ -334,11 +334,15 @@ static VOID AuxRestoreHiddenRecordLocked(PAUX_HIDDEN_PROCESS Record)
     if (!Record->Hidden)
         return;
 
+    PLIST_ENTRY Previous = Record->SavedLinks.Blink;
     List = (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
-    List->Flink = Record->SavedLinks.Flink;
-    List->Blink = Record->SavedLinks.Blink;
-    Record->SavedLinks.Flink->Blink = List;
-    Record->SavedLinks.Blink->Flink = List;
+
+    /* Use the anchor's current successor so processes created while the
+     * target was hidden remain linked. SavedLinks.Flink is diagnostic only. */
+    List->Blink = Previous;
+    List->Flink = Previous->Flink;
+    Previous->Flink->Blink = List;
+    Previous->Flink = List;
     Record->Hidden = FALSE;
 }
 
@@ -372,8 +376,6 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     {
         if (!Record->Hidden || Record->Pid == ProcessId)
             continue;
-        if (Record->SavedLinks.Flink == ExitingLinks)
-            Record->SavedLinks.Flink = ExitingLinks->Flink;
         if (Record->SavedLinks.Blink == ExitingLinks)
             Record->SavedLinks.Blink = ExitingLinks->Blink;
     }
@@ -457,8 +459,6 @@ static NTSTATUS AuxHideProcess(HANDLE pid)
     {
         if (!Existing->Hidden || Existing == Record)
             continue;
-        if (Existing->SavedLinks.Flink == List)
-            Existing->SavedLinks.Flink = List->Flink;
         if (Existing->SavedLinks.Blink == List)
             Existing->SavedLinks.Blink = List->Blink;
     }

@@ -11,9 +11,29 @@ $log = Join-Path $ResultDirectory 'probe.log'
 $stdout = Join-Path $ResultDirectory 'probe.stdout.txt'
 $stderr = Join-Path $ResultDirectory 'probe.stderr.txt'
 "Starting Auxiliary $Test probe at $(Get-Date -Format o)" | Tee-Object -FilePath $log
+$script:reportedLines = 0
+function Report-DkomOutput {
+    if ($Test -ne 'dkom' -or -not (Test-Path $stdout)) { return }
+    $lines = @(Get-Content $stdout)
+    while ($script:reportedLines -lt $lines.Count) {
+        $line = $lines[$script:reportedLines]
+        $script:reportedLines++
+        if ($line) { gh issue comment 15 --repo HFunction2013/GlobalShutdownHook --body $line }
+    }
+}
 $p = Start-Process (Join-Path $BinaryDirectory 'RuntimeProbe.exe') -ArgumentList $Test -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -NoNewWindow
-if (-not $p.WaitForExit(45000)) {
+$deadline = (Get-Date).AddSeconds(45)
+while (-not $p.WaitForExit(1000)) {
+    Report-DkomOutput
+    if ((Get-Date) -ge $deadline) { break }
+}
+Report-DkomOutput
+if (-not $p.HasExited) {
     "TIMEOUT: RuntimeProbe did not exit within 45 seconds" | Tee-Object -FilePath $log -Append
+    if ($Test -eq 'dkom') {
+        gh issue comment 15 --repo HFunction2013/GlobalShutdownHook --body 'TIMEOUT: RuntimeProbe did not exit within 45 seconds'
+        exit 124
+    }
     & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Host
     $exitCode = 124
 } else {

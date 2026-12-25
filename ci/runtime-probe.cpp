@@ -37,6 +37,7 @@ static bool IsProcessVisible(DWORD pid) {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     const DWORD pid = GetCurrentProcessId();
     const char* test = argc > 1 ? argv[1] : "all";
     if (std::strcmp(test, "unload-stage") == 0) {
