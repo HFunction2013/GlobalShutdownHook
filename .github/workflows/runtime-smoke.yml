@@ -1,0 +1,59 @@
+name: Runtime smoke (isolated)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-probe:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Restore cached Windows SDK layout
+        id: cache-sdk
+        uses: actions/cache@v5
+        with:
+          path: C:\winsdk-layout\10.0.26100.0
+          key: winsdk-10.0.26100.0-layout-v1
+          restore-keys: winsdk-10.0.26100.0-layout-
+
+      - name: Download Windows SDK layout on cache miss
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        shell: powershell
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $sdkExe = Join-Path $env:TEMP 'winsdksetup.exe'
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2320455' -OutFile $sdkExe
+          $p = Start-Process $sdkExe -ArgumentList '/layout','C:\winsdk-layout\10.0.26100.0','/quiet' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "SDK layout failed: $($p.ExitCode)" }
+
+      - name: Install Windows SDK and WDK headers
+        shell: powershell
+        run: |
+          $p = Start-Process 'C:\winsdk-layout\10.0.26100.0\winsdksetup.exe' -ArgumentList '/features','+','/quiet','/norestart' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "SDK installation failed: $($p.ExitCode)" }
+          if (-not (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km\ntifs.h')) {
+            throw 'WDK kernel headers are unavailable'
+          }
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - name: Build release binaries without changing signing policy
+        shell: cmd
+        run: msbuild GlobalShutdownHook.sln /p:Configuration=Release /p:Platform=x64 /m /v:minimal /nologo
+
+      - name: Attempt bounded driver service starts
+        shell: pwsh
+        run: ./ci/runtime-smoke.ps1 -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke"
+
+      - name: Upload runtime evidence
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-issue-12
+          path: runtime-smoke/
+          if-no-files-found: error
+          retention-days: 30
