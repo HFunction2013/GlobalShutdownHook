@@ -90,6 +90,7 @@ jobs:
 
       - name: Diagnose Auxiliary unload stage after QUITTING
         shell: pwsh
+        timeout-minutes: 2
         run: |
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
@@ -100,7 +101,6 @@ jobs:
             & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-stage 2>&1 | Tee-Object "$out/stage-after-18s.txt"
             taskkill.exe /PID $stop.Id /T /F
           }
-          sc.exe delete GshCiAuxiliary
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()
