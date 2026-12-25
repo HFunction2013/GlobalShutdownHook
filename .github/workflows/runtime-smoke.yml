@@ -48,7 +48,13 @@ jobs:
         shell: cmd
         run: msbuild GlobalShutdownHook.sln /p:Configuration=Release /p:Platform=x64 /m /v:minimal /nologo
 
-      - name: Attempt bounded driver service starts
+      - name: Compile CI-only user-mode probe
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /W4 /EHsc ci\runtime-probe.cpp /Fe:bin\x64\Release\RuntimeProbe.exe
+
+      - name: Test-sign CI drivers and attempt bounded runtime checks
         shell: pwsh
         run: ./ci/runtime-smoke.ps1 -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke"
 
