@@ -261,7 +261,13 @@ static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
     PEPROCESS pEProcess = NULL;
     NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
     if (!NT_SUCCESS(status))
-        return status;
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] SetProcessProtection: PID=%p level=0x%02X lookup failed 0x%X\n",
+                   pid, protectionLevel, status);
+        /* Issue #14: distinguish a PID lookup failure from an invalid signer
+         * parameter through the Win32 error visible to runtime probes. */
+        return status == STATUS_INVALID_PARAMETER ? STATUS_NOT_FOUND : status;
+    }
 
     PUCHAR pProc = (PUCHAR)pEProcess;
     pProc[g_OffsetProtection]     = protectionLevel;       /* Protection */

@@ -616,36 +616,8 @@ namespace KHook
                 bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) && NT_SUCCESS(EventTraceControl(EtwpStartTrace));
                 DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
 
-                if (m_DetectThreadObject)
-                {
-                        DbgPrintEx(0, 0, "[%s] Wait For Detect Thread Termination \n", __FUNCTION__);
-                        KeWaitForSingleObject(m_DetectThreadObject, Executive, KernelMode, false, NULL);
-                        //Win7 7600 系统为 ObDereferenceObject, Win7 7601及以上为ObfDereferenceObject
-                        //采用MmGetSystemRoutineAddress动态获取相应的函数地址，解决在Win7 7600上不能加载驱动问题
-                        UNICODE_STRING usObfDereferenceObject = RTL_CONSTANT_STRING(L"ObfDereferenceObject");
-                        ObfDereferenceObjectPtr fnObfDereferenceObject = (ObfDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObfDereferenceObject);
-                        if (fnObfDereferenceObject)
-                        {
-                                fnObfDereferenceObject(m_DetectThreadObject);
-                        }
-                        else
-                        {
-
-                                UNICODE_STRING usObDereferenceObject = RTL_CONSTANT_STRING(L"ObDereferenceObject");
-                                ObDereferenceObjectPtr fnObDereferenceObject = (ObDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObDereferenceObject);
-                                if (fnObDereferenceObject)
-                                {
-                                        fnObDereferenceObject(m_DetectThreadObject);
-                                }
-                                else
-                                {
-                                        DbgPrintEx(0, 0, "[%s] Can't Find ObDereferenceObject or ObfDereferenceObject \n", __FUNCTION__);
-                                }
-                        }
-                        /*ObDereferenceObject(m_DetectThreadObject);*/
-                        DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
-                }
-                //m_GetCpuClock值还原要在线程停止之后，否则可能还原后又被线程里的逻辑改为我们的函数了
+                // Issue #13: restore hooks before waiting for the detect thread.
+                // Waiting first can let the thread re-enter the patched clock path.
                 *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
                 DbgPrintEx(0, 0, "[%s] Restore GetCpuClock is  %p \n", __FUNCTION__, *m_GetCpuClock);
                 // Win10 1909以上系统需要恢复环境
@@ -697,6 +669,32 @@ namespace KHook
                         *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
                         DbgPrintEx(0, 0, "[%s] Restore HvlGetQpcBias is %p \n", __FUNCTION__, m_OriginalHvlGetQpcBias);
 
+                }
+
+                // All hooks are restored now; no new callback can be started.
+                // Wait for the detect thread to observe m_DetectThreadStatus=false
+                // before releasing its object or returning to DriverUnload.
+                if (m_DetectThreadObject)
+                {
+                        DbgPrintEx(0, 0, "[%s] Wait For Detect Thread Termination \n", __FUNCTION__);
+                        KeWaitForSingleObject(m_DetectThreadObject, Executive, KernelMode, false, NULL);
+                        UNICODE_STRING usObfDereferenceObject = RTL_CONSTANT_STRING(L"ObfDereferenceObject");
+                        ObfDereferenceObjectPtr fnObfDereferenceObject = (ObfDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObfDereferenceObject);
+                        if (fnObfDereferenceObject)
+                        {
+                                fnObfDereferenceObject(m_DetectThreadObject);
+                        }
+                        else
+                        {
+                                UNICODE_STRING usObDereferenceObject = RTL_CONSTANT_STRING(L"ObDereferenceObject");
+                                ObDereferenceObjectPtr fnObDereferenceObject = (ObDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObDereferenceObject);
+                                if (fnObDereferenceObject)
+                                {
+                                        fnObDereferenceObject(m_DetectThreadObject);
+                                }
+                        }
+                        m_DetectThreadObject = NULL;
+                        DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
                 }
 
                 if (bResult)
