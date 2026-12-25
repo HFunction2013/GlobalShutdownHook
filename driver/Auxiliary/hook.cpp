@@ -610,22 +610,29 @@ namespace KHook
 
         unsigned long m_StopStage = 0;
         unsigned long GetStopStage() { return m_StopStage; }
+        void RecordStopStage(unsigned long Stage)
+        {
+                m_StopStage = Stage;
+                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                        L"AuxiliaryKHookStopStage", REG_DWORD, &Stage, sizeof(Stage));
+        }
 
         // Í£Ö¹ï¿½ï¿½ï¿½ï¿½ï¿½ß³ï¿½
         bool Stop()
         {
-                m_StopStage = 1;
+                RecordStopStage(1);
                 // Í£Ö¹¼ì²âÏß³Ì
                 m_DetectThreadStatus = false;
 
                 bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) && NT_SUCCESS(EventTraceControl(EtwpStartTrace));
-                m_StopStage = 2;
+                RecordStopStage(2);
                 DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
 
                 // Issue #13: restore hooks before waiting for the detect thread.
                 // Waiting first can let the thread re-enter the patched clock path.
                 *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
-                m_StopStage = 3;
+                RecordStopStage(3);
                 DbgPrintEx(0, 0, "[%s] Restore GetCpuClock is  %p \n", __FUNCTION__, *m_GetCpuClock);
                 // Win10 1909ÒÔÉÏÏµÍ³ÐèÒª»Ö¸´»·¾³
                 if (m_BuildNumber > 18363)
@@ -679,12 +686,12 @@ namespace KHook
                 }
 
                 // All hooks are restored now; no new callback can be started.
-                m_StopStage = 4;
+                RecordStopStage(4);
                 // Wait for the detect thread to observe m_DetectThreadStatus=false
                 // before releasing its object or returning to DriverUnload.
                 if (m_DetectThreadObject)
                 {
-                        m_StopStage = 5;
+                        RecordStopStage(5);
                         DbgPrintEx(0, 0, "[%s] Wait For Detect Thread Termination \n", __FUNCTION__);
                         KeWaitForSingleObject(m_DetectThreadObject, Executive, KernelMode, false, NULL);
                         UNICODE_STRING usObfDereferenceObject = RTL_CONSTANT_STRING(L"ObfDereferenceObject");
@@ -703,7 +710,7 @@ namespace KHook
                                 }
                         }
                         m_DetectThreadObject = NULL;
-                        m_StopStage = 6;
+                        RecordStopStage(6);
                         DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
                 }
 

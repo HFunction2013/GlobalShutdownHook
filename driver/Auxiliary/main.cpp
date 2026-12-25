@@ -21,6 +21,13 @@
 
 /* 原始 syscall 函数指针 */
 static volatile LONG g_UnloadStage = 0;
+static VOID RecordUnloadStage(LONG Stage)
+{
+    g_UnloadStage = Stage;
+    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+        L"AuxiliaryDriverUnloadStage", REG_DWORD, &Stage, sizeof(Stage));
+}
 static PVOID g_OriginalNtUnloadDriver = NULL;
 static PVOID g_OriginalNtTerminateProcess = NULL;
 static PVOID g_OriginalNtShutdownSystem = NULL;
@@ -773,12 +780,12 @@ static NTSTATUS AuxCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
 VOID DriverUnload(PDRIVER_OBJECT driver)
 {
-    g_UnloadStage = 1;
+    RecordUnloadStage(1);
     DbgPrintEx(0, 0, "[Auxiliary] Unloading Auxiliary.sys\n");
 
     /* 停止 InfinityHook */
     KHook::Stop();
-    g_UnloadStage = 2;
+    RecordUnloadStage(2);
 
     /* 等待所有 CPU 退出 hook 回调，避免卸载后仍有 CPU 执行已释放的回调
      * GetCpuClock 恢复后，已进入回调的 CPU 可能仍在执行 InfinityCallback。
@@ -789,7 +796,7 @@ VOID DriverUnload(PDRIVER_OBJECT driver)
         delay.QuadPart = -500 * 10000 * 20; /* 10s，确保所有 CPU 退出回调 */
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
-    g_UnloadStage = 3;
+    RecordUnloadStage(3);
     DbgPrintEx(0, 0, "[Auxiliary] Waited 10s for all CPUs to exit hook callback\n");
 
     /* 删除符号链接和设备对象 */
