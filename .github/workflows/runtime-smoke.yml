@@ -106,8 +106,25 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Unload Auxiliary after QUITTING was requested
+      - name: Diagnose Auxiliary unload stage after QUITTING
         shell: pwsh
         run: |
-          sc.exe stop GshCiAuxiliary
+          $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
+          Start-Sleep -Seconds 3
+          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-stage 2>&1 | Tee-Object "$out/stage-after-3s.txt"
+          if (-not $stop.WaitForExit(15000)) {
+            & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-stage 2>&1 | Tee-Object "$out/stage-after-18s.txt"
+            taskkill.exe /PID $stop.Id /T /F
+          }
           sc.exe delete GshCiAuxiliary
+
+      - name: Upload unload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-unload-issue-13
+          path: runtime-smoke-auxiliary-probe/unload/
+          if-no-files-found: error
+          retention-days: 30

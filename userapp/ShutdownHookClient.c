@@ -1014,7 +1014,7 @@ static int CmdInit(VOID)
                 AUX_PROTECTION_INPUT req;
                 DWORD br = 0;
                 req.Pid = (HANDLE)(ULONG_PTR)bgSrvPidVal;
-                req.ProtectionLevel = PROTECTION_LEVEL_WINTCB;
+                req.ProtectionLevel = AUX_PROTECTION_LEVEL_WINTCB;
                 if (DeviceIoControl(hAuxPpl, IOCTL_AUX_SET_PROTECTION, &req, sizeof(req),
                                     NULL, 0, &br, NULL))
                 {

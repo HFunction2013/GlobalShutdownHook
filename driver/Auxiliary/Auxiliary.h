@@ -29,17 +29,13 @@ typedef unsigned char UCHAR;
 #define IOCTL_AUX_UNHIDE_PROCESS    CTL_CODE(FILE_DEVICE_UNKNOWN, AUX_IOCTL_BASE + 6, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_AUX_SET_QUITTING      CTL_CODE(FILE_DEVICE_UNKNOWN, AUX_IOCTL_BASE + 7, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_AUX_ARM_SHUTDOWN      CTL_CODE(FILE_DEVICE_UNKNOWN, AUX_IOCTL_BASE + 8, METHOD_BUFFERED, FILE_ANY_ACCESS)
-/* ---- 保护级别定义 (PPL, 照抄 PPLcontrol 编码: (SignerType << 4) | Level) ---- */
-/* PS_PROTECTED_TYPE: 0=None, 1=PPL(ProtectedLight), 2=PP(Protected) */
-/* PS_PROTECTED_SIGNER: 6=WinTcb */
-/* WinTcb PPL = (6 << 4) | 1 = 0x61; WinTcb PP = (6 << 4) | 2 = 0x62 */
-#ifndef PROTECTION_LEVEL_WINTCB
-#define PROTECTION_LEVEL_WINTCB     0x61
-#endif
-/* 解除保护: ProtectionLevel = 0 */
-#ifndef PROTECTION_LEVEL_NONE
-#define PROTECTION_LEVEL_NONE       0x00
-#endif
+#define IOCTL_AUX_GET_UNLOAD_STAGE  CTL_CODE(FILE_DEVICE_UNKNOWN, AUX_IOCTL_BASE + 9, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* Raw EPROCESS Protection encoding: (PS_PROTECTED_SIGNER << 4) | type.
+ * These names MUST NOT collide with Win32 PROTECTION_LEVEL_* constants:
+ * winnt.h defines PROTECTION_LEVEL_WINTCB as 5 and PROTECTION_LEVEL_NONE as
+ * 0xFFFFFFFE, which are a different API enumeration (issue #14). */
+#define AUX_PROTECTION_LEVEL_WINTCB     0x61  /* PPL (1), WinTcb signer (6) */
+#define AUX_PROTECTION_LEVEL_NONE       0x00  /* no protection */
 /* ---- 输入结构 ---- */
 typedef struct _AUX_PROTECTION_INPUT {
     HANDLE Pid;

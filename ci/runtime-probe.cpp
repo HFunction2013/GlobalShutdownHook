@@ -39,20 +39,50 @@ static bool IsProcessVisible(DWORD pid) {
 int main(int argc, char** argv) {
     const DWORD pid = GetCurrentProcessId();
     const char* test = argc > 1 ? argv[1] : "all";
+    if (std::strcmp(test, "unload-stage") == 0) {
+        HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (device == INVALID_HANDLE_VALUE) {
+            std::printf("Unload stage query open failed: %lu\n", GetLastError());
+            return 1;
+        }
+        ULONG stage = 0;
+        DWORD returned = 0;
+        BOOL ok = DeviceIoControl(device, IOCTL_AUX_GET_UNLOAD_STAGE, nullptr, 0,
+                                  &stage, sizeof(stage), &returned, nullptr);
+        DWORD error = GetLastError();
+        CloseHandle(device);
+        std::printf("Unload stage: %lu (driver=%lu, KHook::Stop=%lu), ok=%d, error=%lu\n",
+                    stage, stage / 100, stage % 100, ok, error);
+        return ok ? 0 : 1;
+    }
     const bool doPpl = std::strcmp(test, "all") == 0 || std::strcmp(test, "ppl") == 0;
     const bool doDkom = std::strcmp(test, "all") == 0 || std::strcmp(test, "dkom") == 0;
     const bool doTerminate = std::strcmp(test, "all") == 0 || std::strcmp(test, "terminate") == 0;
     int failures = 0;
 
     if (doPpl) {
-    AUX_PROTECTION_INPUT protection = { (HANDLE)(ULONG_PTR)pid, PROTECTION_LEVEL_WINTCB };
+    AUX_PROTECTION_INPUT protection = { (HANDLE)(ULONG_PTR)pid, AUX_PROTECTION_LEVEL_WINTCB };
     bool pplSet = SendAux(IOCTL_AUX_SET_PROTECTION, &protection, sizeof(protection));
-    std::printf("PPL WinTcb set/read-back: %s\n", pplSet ? "PASS" : "FAIL");
-    if (!pplSet) ++failures;
-    protection.ProtectionLevel = PROTECTION_LEVEL_NONE;
+    PROCESS_PROTECTION_LEVEL_INFORMATION protectionInfo = {};
+    bool queryProtected = GetProcessInformation(GetCurrentProcess(), ProcessProtectionLevelInfo,
+                                                &protectionInfo, sizeof(protectionInfo)) != FALSE;
+    bool effectivePpl = queryProtected && protectionInfo.ProtectionLevel == PROTECTION_LEVEL_WINTCB_LIGHT;
+    std::printf("PPL WinTcb set/read-back: %s; GetProcessInformation: %s (0x%08lX)\n",
+                pplSet ? "PASS" : "FAIL", effectivePpl ? "WINTCB_LIGHT" : "UNEXPECTED",
+                protectionInfo.ProtectionLevel);
+    if (!pplSet || !effectivePpl) ++failures;
+    protection.ProtectionLevel = AUX_PROTECTION_LEVEL_NONE;
     bool pplCleared = SendAux(IOCTL_AUX_SET_PROTECTION, &protection, sizeof(protection));
-    std::printf("PPL restore/read-back: %s\n", pplCleared ? "PASS" : "FAIL");
-    if (!pplCleared) ++failures;
+    protectionInfo = {};
+    bool queryCleared = GetProcessInformation(GetCurrentProcess(), ProcessProtectionLevelInfo,
+                                              &protectionInfo, sizeof(protectionInfo)) != FALSE;
+    bool effectiveNone = queryCleared && protectionInfo.ProtectionLevel == PROTECTION_LEVEL_NONE;
+    std::printf("PPL restore/read-back: %s; GetProcessInformation: %s (0x%08lX)\n",
+                pplCleared ? "PASS" : "FAIL", effectiveNone ? "NONE" : "UNEXPECTED",
+                protectionInfo.ProtectionLevel);
+    if (!pplCleared || !effectiveNone) ++failures;
     }
 
     if (doDkom) {

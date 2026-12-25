@@ -20,6 +20,7 @@
  * ============================================================ */
 
 /* 原始 syscall 函数指针 */
+static volatile LONG g_UnloadStage = 0;
 static PVOID g_OriginalNtUnloadDriver = NULL;
 static PVOID g_OriginalNtTerminateProcess = NULL;
 static PVOID g_OriginalNtShutdownSystem = NULL;
@@ -245,7 +246,7 @@ static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
     UCHAR signerType = (protectionLevel >> 4) & 0xF;
     UCHAR signatureLevel;
     UCHAR sectionSignatureLevel;
-    if (protectionLevel == PROTECTION_LEVEL_NONE)
+    if (protectionLevel == AUX_PROTECTION_LEVEL_NONE)
     {
         signatureLevel = SE_SIGNING_LEVEL_UNCHECKED;
         sectionSignatureLevel = SE_SIGNING_LEVEL_UNCHECKED;
@@ -685,6 +686,21 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         DbgPrintEx(0, 0, "[Auxiliary] Shutdown passthrough armed (2 attempts, 10s window)\n");
         break;
 
+    case IOCTL_AUX_GET_UNLOAD_STAGE:
+    {
+        if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(ULONG))
+        {
+            *(PULONG)Irp->AssociatedIrp.SystemBuffer =
+                (ULONG)(g_UnloadStage * 100 + (LONG)KHook::GetStopStage());
+            info = sizeof(ULONG);
+        }
+        else
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
+
     case IOCTL_AUX_SET_PROTECTION:
     {
         if (irpSp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(AUX_PROTECTION_INPUT))
@@ -757,10 +773,12 @@ static NTSTATUS AuxCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
 VOID DriverUnload(PDRIVER_OBJECT driver)
 {
+    g_UnloadStage = 1;
     DbgPrintEx(0, 0, "[Auxiliary] Unloading Auxiliary.sys\n");
 
     /* 停止 InfinityHook */
     KHook::Stop();
+    g_UnloadStage = 2;
 
     /* 等待所有 CPU 退出 hook 回调，避免卸载后仍有 CPU 执行已释放的回调
      * GetCpuClock 恢复后，已进入回调的 CPU 可能仍在执行 InfinityCallback。
@@ -771,6 +789,7 @@ VOID DriverUnload(PDRIVER_OBJECT driver)
         delay.QuadPart = -500 * 10000 * 20; /* 10s，确保所有 CPU 退出回调 */
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
+    g_UnloadStage = 3;
     DbgPrintEx(0, 0, "[Auxiliary] Waited 10s for all CPUs to exit hook callback\n");
 
     /* 删除符号链接和设备对象 */
