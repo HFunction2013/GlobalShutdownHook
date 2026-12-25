@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <cstdio>
+#include <cstring>
 #include "../driver/GlobalShutdownHook/gsh_common.h"
 #include "../driver/Auxiliary/Auxiliary.h"
 
@@ -35,10 +36,15 @@ static bool IsProcessVisible(DWORD pid) {
     return found;
 }
 
-int main() {
+int main(int argc, char** argv) {
     const DWORD pid = GetCurrentProcessId();
+    const char* test = argc > 1 ? argv[1] : "all";
+    const bool doPpl = std::strcmp(test, "all") == 0 || std::strcmp(test, "ppl") == 0;
+    const bool doDkom = std::strcmp(test, "all") == 0 || std::strcmp(test, "dkom") == 0;
+    const bool doTerminate = std::strcmp(test, "all") == 0 || std::strcmp(test, "terminate") == 0;
     int failures = 0;
 
+    if (doPpl) {
     AUX_PROTECTION_INPUT protection = { (HANDLE)(ULONG_PTR)pid, PROTECTION_LEVEL_WINTCB };
     bool pplSet = SendAux(IOCTL_AUX_SET_PROTECTION, &protection, sizeof(protection));
     std::printf("PPL WinTcb set/read-back: %s\n", pplSet ? "PASS" : "FAIL");
@@ -47,7 +53,9 @@ int main() {
     bool pplCleared = SendAux(IOCTL_AUX_SET_PROTECTION, &protection, sizeof(protection));
     std::printf("PPL restore/read-back: %s\n", pplCleared ? "PASS" : "FAIL");
     if (!pplCleared) ++failures;
+    }
 
+    if (doDkom) {
     AUX_HIDE_INPUT hide = { (HANDLE)(ULONG_PTR)pid };
     bool hideRequest = SendAux(IOCTL_AUX_HIDE_PROCESS, &hide, sizeof(hide));
     bool hidden = hideRequest && !IsProcessVisible(pid);
@@ -57,7 +65,10 @@ int main() {
     bool restored = unhideRequest && IsProcessVisible(pid);
     std::printf("DKOM restored to snapshot: %s\n", restored ? "PASS" : "FAIL");
     if (!restored) ++failures;
+    }
 
+    if (doTerminate) {
+    // Use a disposable non-critical child as the registered BgSrv stand-in.
     // Use a disposable non-critical child as the registered BgSrv stand-in.
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
@@ -85,6 +96,7 @@ int main() {
     if (target) CloseHandle(target);
     WaitForSingleObject(pi.hProcess, 5000);
     CloseHandle(pi.hProcess);
+    }
     std::printf("CI runtime probe failures: %d\n", failures);
     return failures;
 }

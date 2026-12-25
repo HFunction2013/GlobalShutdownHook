@@ -80,9 +80,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Probe Auxiliary PPL DKOM and terminate filtering
+      - name: Probe Auxiliary PPL write and read-back
         shell: pwsh
-        run: ./ci/aux-probe.ps1 -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe"
+        run: ./ci/aux-probe.ps1 -Test ppl -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/ppl"
+
+      - name: Probe Auxiliary DKOM hide and restore
+        shell: pwsh
+        run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
+
+      - name: Probe Auxiliary terminate filtering and unload
+        shell: pwsh
+        run: ./ci/aux-probe.ps1 -Test terminate -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
 
       - name: Upload Auxiliary probe evidence
         if: always()
