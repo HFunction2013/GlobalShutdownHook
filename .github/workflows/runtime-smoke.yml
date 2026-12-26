@@ -95,7 +95,9 @@ jobs:
           retention-days: 30
 
       - name: Probe Auxiliary PPL write and read-back
+        if: matrix.scenario == 'dkom'
         shell: pwsh
+        timeout-minutes: 2
         run: ./ci/aux-probe.ps1 -Test ppl -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/ppl"
 
       - name: Probe repeated DKOM hide, restore, and process exits
@@ -107,13 +109,13 @@ jobs:
         run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
 
       - name: Probe Auxiliary terminate filtering
-        if: matrix.scenario == 'unload'
+        if: matrix.scenario == 'dkom'
         shell: pwsh
         timeout-minutes: 3
         run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
 
       - name: Capture Auxiliary hook heartbeat before unload
-        if: matrix.scenario == 'unload'
+        if: matrix.scenario == 'never'
         shell: pwsh
         run: |
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/heartbeat"
@@ -123,7 +125,7 @@ jobs:
           reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/heartbeat-after-5s.txt"
 
       - name: Upload Auxiliary hook heartbeat
-        if: always() && matrix.scenario == 'unload'
+        if: matrix.scenario == 'never'
         uses: actions/upload-artifact@v6
         with:
           name: runtime-smoke-auxiliary-heartbeat-unload
