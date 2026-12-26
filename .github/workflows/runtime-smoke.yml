@@ -84,8 +84,6 @@ jobs:
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-load"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/aux-registry.txt"
-          Start-Sleep -Seconds 2
-          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/aux-registry-2s.txt"
 
       - name: Upload Auxiliary load evidence
         if: always()
