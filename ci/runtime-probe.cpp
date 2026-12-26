@@ -324,8 +324,12 @@ static LONG TryDirectAuxiliaryUnload(void) {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     PNtUnloadDriver fn = ntdll ? (PNtUnloadDriver)GetProcAddress(ntdll, "NtUnloadDriver") : nullptr;
     if (!fn) return (LONG)0xC0000002L;
+    static const wchar_t servicePath[] =
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\GshCiAuxiliary";
     UNICODE_STRING serviceName;
-    RtlInitUnicodeString(&serviceName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\GshCiAuxiliary");
+    serviceName.Buffer = (PWSTR)servicePath;
+    serviceName.Length = (USHORT)((sizeof(servicePath) / sizeof(servicePath[0]) - 1) * sizeof(wchar_t));
+    serviceName.MaximumLength = (USHORT)(serviceName.Length + sizeof(wchar_t));
     return (LONG)fn(&serviceName);
 }
 
