@@ -49,7 +49,7 @@ namespace KHook
         bool m_DetectThreadEventInit = false;
 
         // 修改跟踪设置
-        NTSTATUS EventTraceControl(ETWP_TRACE_TYPE nType)
+        NTSTATUS EventTraceControl(ETWP_TRACE_TYPE nType, bool enableSystemCall = true)
         {
                 const unsigned long nTag = 'VMON';
 
@@ -93,7 +93,7 @@ namespace KHook
 
                 // 执行操作
                 unsigned long nLength = 0;
-                if (nType == ETWP_TRACE_TYPE::EtwpUpdateTrace) pProperty->EnableFlags = EVENT_TRACE_FLAG_SYSTEMCALL;
+                if (nType == ETWP_TRACE_TYPE::EtwpUpdateTrace && enableSystemCall) pProperty->EnableFlags = EVENT_TRACE_FLAG_SYSTEMCALL;
                 NTSTATUS ntStatus = NtTraceControl(nType, pProperty, PAGE_SIZE, pProperty, PAGE_SIZE, &nLength);
 
                 // 释放内存空间
@@ -717,6 +717,7 @@ if (!m_HalpOriginalCounterPatched)
                 m_Stopping = true;
                 m_DetectThreadStatus = false;
                 RecordStopStage(2);
+                EventTraceControl(EtwpUpdateTrace, false);
                 if (m_GetCpuClock && m_GetCpuClockPatched)
                 {
                         *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
