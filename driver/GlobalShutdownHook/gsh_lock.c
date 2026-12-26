@@ -39,6 +39,16 @@ static ULONG64 HashPassword(PCWSTR Password)
 }
 
 /* ---- 初始化 ---- */
+static VOID LockWriteSharedPassword(VOID)
+{
+    RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE,
+                         L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook");
+    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                          L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                          L"PasswordHash", REG_QWORD,
+                          (PVOID)&g_PasswordHash, sizeof(g_PasswordHash));
+}
+
 VOID LockInitialize(VOID)
 {
     g_Locked = GSH_LOCKED;
@@ -47,11 +57,13 @@ VOID LockInitialize(VOID)
     /* Release 版本：设置默认密码 "FuckingShit" */
     g_PasswordHash = HashPassword(L"FuckingShit");
 #endif
+    LockWriteSharedPassword();
 }
 
 VOID LockDestroy(VOID)
 {
     g_PasswordHash = 0;
+    LockWriteSharedPassword();
 }
 
 /* ---- 查询 ---- */
@@ -73,9 +85,10 @@ BOOLEAN LockHasPassword(VOID)
 /* ---- 密码验证 ---- */
 BOOLEAN LockCheckPassword(PCWSTR Password)
 {
+    /* No password configured means no action that requires a password is
+     * authorized. Callers must set a password first. */
     if (g_PasswordHash == 0) {
-        /* 无密码时，任何密码（包括空）都通过 */
-        return TRUE;
+        return FALSE;
     }
     if (!Password) return FALSE;
     return (HashPassword(Password) == g_PasswordHash);
@@ -140,6 +153,7 @@ NTSTATUS LockSetPassword(PCWSTR OldPassword, PCWSTR NewPassword)
     }
     /* 设置新密码哈希 */
     g_PasswordHash = HashPassword(NewPassword);
+    LockWriteSharedPassword();
     DbgPrint("GSH: Password changed.\n");
     return STATUS_SUCCESS;
 }
@@ -148,13 +162,14 @@ NTSTATUS LockSetPassword(PCWSTR OldPassword, PCWSTR NewPassword)
 NTSTATUS LockRemovePassword(PCWSTR Password)
 {
     if (g_PasswordHash == 0) {
-        /* 已经没有密码了 */
-        return STATUS_SUCCESS;
+        /* There is no password to remove; require a configured password. */
+        return STATUS_ACCESS_DENIED;
     }
     if (!LockCheckPassword(Password)) {
         return STATUS_ACCESS_DENIED;
     }
     g_PasswordHash = 0;
-    DbgPrint("GSH: Password removed. No protection now.\n");
+    LockWriteSharedPassword();
+    DbgPrint("GSH: Password removed; privileged actions now locked until a new password is set.\n");
     return STATUS_SUCCESS;
 }

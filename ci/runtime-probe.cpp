@@ -218,7 +218,7 @@ static int WatchUnloadRegistry(int timeoutSeconds, const char* logPath) {
     }
 }
 
-static bool SendAux(DWORD code, void* input = nullptr, DWORD inputSize = 0) {
+static bool SendAux(DWORD code, void* input = nullptr, DWORD inputSize = 0, bool quiet = false) {
     HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -230,7 +230,7 @@ static bool SendAux(DWORD code, void* input = nullptr, DWORD inputSize = 0) {
     BOOL ok = DeviceIoControl(device, code, input, inputSize, nullptr, 0, &returned, nullptr);
     DWORD error = GetLastError();
     CloseHandle(device);
-    if (!ok) std::fprintf(stderr, "Auxiliary IOCTL %lu failed: %lu\n", code, error);
+    if (!ok && !quiet) std::fprintf(stderr, "Auxiliary IOCTL %lu failed: %lu\n", code, error);
     return ok != FALSE;
 }
 
@@ -346,6 +346,62 @@ static bool AuxiliaryDevicePresent(DWORD* openError) {
     return false;
 }
 
+static int RunGshAuthTest() {
+    HANDLE device = CreateFileW(GSH_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (device == INVALID_HANDLE_VALUE) {
+        std::printf("GSH auth test: open failed error=%lu FAIL\n", GetLastError());
+        return 1;
+    }
+    auto send = [&](DWORD code, void* input, DWORD inputSize, DWORD* error) -> bool {
+        DWORD returned = 0;
+        BOOL ok = DeviceIoControl(device, code, input, inputSize, nullptr, 0, &returned, nullptr);
+        if (error) *error = ok ? 0 : GetLastError();
+        return ok != FALSE;
+    };
+    int failures = 0;
+    DWORD err = 0;
+    bool unhookNoPwd = send(IOCTL_GSH_UNHOOK_ALL, nullptr, 0, &err);
+    std::printf("GSH unhook without password rejected: %s (error=%lu)\n",
+                !unhookNoPwd ? "PASS" : "FAIL", err);
+    if (unhookNoPwd) ++failures;
+    WCHAR wrong[] = L"wrong-password";
+    bool unhookWrongPwd = send(IOCTL_GSH_UNHOOK_ALL, wrong, sizeof(wrong), &err);
+    std::printf("GSH unhook with wrong password rejected: %s (error=%lu)\n",
+                !unhookWrongPwd ? "PASS" : "FAIL", err);
+    if (unhookWrongPwd) ++failures;
+    bool exitNoPwd = send(IOCTL_GSH_REQUEST_EXIT, nullptr, 0, &err);
+    std::printf("GSH request_exit without password rejected: %s (error=%lu)\n",
+                !exitNoPwd ? "PASS" : "FAIL", err);
+    if (exitNoPwd) ++failures;
+    bool exitWrongPwd = send(IOCTL_GSH_REQUEST_EXIT, wrong, sizeof(wrong), &err);
+    std::printf("GSH request_exit with wrong password rejected: %s (error=%lu)\n",
+                !exitWrongPwd ? "PASS" : "FAIL", err);
+    if (exitWrongPwd) ++failures;
+    WCHAR defaultPwd[] = L"FuckingShit";
+    bool verifyGood = send(IOCTL_GSH_VERIFY_PASS, defaultPwd, sizeof(defaultPwd), &err);
+    std::printf("GSH verify default password accepted: %s (error=%lu)\n",
+                verifyGood ? "PASS" : "FAIL", err);
+    if (!verifyGood) ++failures;
+    bool verifyWrong = send(IOCTL_GSH_VERIFY_PASS, wrong, sizeof(wrong), &err);
+    std::printf("GSH verify wrong password rejected: %s (error=%lu)\n",
+                !verifyWrong ? "PASS" : "FAIL", err);
+    if (verifyWrong) ++failures;
+    GSH_LOCK_STATUS lockStatus = {};
+    DWORD returned = 0;
+    BOOL queryOk = DeviceIoControl(device, IOCTL_GSH_QUERY_LOCK_STATUS, nullptr, 0,
+                                   &lockStatus, sizeof(lockStatus), &returned, nullptr);
+    bool exitNotRequested = queryOk && lockStatus.Reserved[0] == 0;
+    std::printf("GSH exit not requested by failed auth: %s (query_ok=%d state=%lu)\n",
+                exitNotRequested ? "PASS" : "FAIL", queryOk ? 1 : 0,
+                (unsigned long)lockStatus.Reserved[0]);
+    if (!exitNotRequested) ++failures;
+    CloseHandle(device);
+    std::printf("GSH auth test failures: %d\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
     const unsigned long long cyclesPerSecond = 2500000000ULL;
     FILE* logFile = nullptr;
@@ -459,6 +515,9 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const DWORD pid = GetCurrentProcessId();
     const char* test = argc > 1 ? argv[1] : "all";
+    if (std::strcmp(test, "gsh-auth") == 0) {
+        return RunGshAuthTest();
+    }
     if (std::strcmp(test, "unload-cycle") == 0) {
         int timeout = argc > 2 ? std::atoi(argv[2]) : 30;
         const char* logPath = argc > 3 ? argv[3] : nullptr;
@@ -634,8 +693,18 @@ int main(int argc, char** argv) {
                 blocked ? "PASS" : "FAIL", terminateError);
     if (!blocked) ++failures;
 
+    // Password gate: unauthenticated destructive Auxiliary IOCTLs must be rejected.
+    bool quitNoPwd = SendAux(IOCTL_AUX_SET_QUITTING, nullptr, 0, true);
+    bool armNoPwd = SendAux(IOCTL_AUX_ARM_SHUTDOWN, nullptr, 0, true);
+    std::printf("Auxiliary password gate (no password rejected): quit=%s arm=%s\n",
+                !quitNoPwd ? "PASS" : "FAIL", !armNoPwd ? "PASS" : "FAIL");
+    if (quitNoPwd || armNoPwd) ++failures;
+
     // Open the legitimate cleanup window, then prove the child can terminate.
-    SendAux(IOCTL_AUX_SET_QUITTING);
+    WCHAR defaultPwd[] = L"FuckingShit";
+    bool authQuit = SendAux(IOCTL_AUX_SET_QUITTING, defaultPwd, sizeof(defaultPwd));
+    std::printf("Auxiliary set_quitting with password: %s\n", authQuit ? "PASS" : "FAIL");
+    if (!authQuit) ++failures;
     if (target && !terminated) TerminateProcess(target, 1);
     if (target) CloseHandle(target);
     WaitForSingleObject(pi.hProcess, 5000);

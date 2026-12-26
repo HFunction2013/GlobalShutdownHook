@@ -42,6 +42,7 @@ static NTSTATUS GshIoctlRmPass(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 static NTSTATUS GshIoctlShutdownNow(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 static NTSTATUS GshIoctlQueryLockStatus(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 static NTSTATUS GshIoctlRequestExit(PIRP Irp, PIO_STACK_LOCATION IrpSp);
+static NTSTATUS GshIoctlVerifyPass(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 static NTSTATUS GshIoctlCheckQuitting(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 static NTSTATUS GshIoctlGetQueue(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 
@@ -236,6 +237,9 @@ NTSTATUS GshDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         case IOCTL_GSH_CHECK_QUITTING:
             status = GshIoctlCheckQuitting(Irp, irpSp);
             break;
+        case IOCTL_GSH_VERIFY_PASS:
+            status = GshIoctlVerifyPass(Irp, irpSp);
+            break;
         default:
             status = STATUS_INVALID_DEVICE_REQUEST;
             break;
@@ -303,18 +307,36 @@ static NTSTATUS GshIoctlClearFailLog(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     return STATUS_SUCCESS;
 }
 
-/* ---- IOCTL: 恢复所有 hook ---- */
+/* Extract a NUL-terminated password string from the IOCTL input buffer. */
+static BOOLEAN GshGetPasswordInput(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCWSTR *Password)
+{
+    ULONG inLen = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
+    PCWSTR buffer = (PCWSTR)Irp->AssociatedIrp.SystemBuffer;
+    ULONG maxChars;
+    if (!buffer || inLen < sizeof(WCHAR)) return FALSE;
+    maxChars = inLen / sizeof(WCHAR);
+    if (maxChars > GSH_MAX_PASS_LEN) maxChars = GSH_MAX_PASS_LEN;
+    for (ULONG i = 0; i < maxChars; i++) {
+        if (buffer[i] == 0) {
+            *Password = buffer;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* ---- IOCTL: 恢复所有 hook（必须提供当前密码） ---- */
 static NTSTATUS GshIoctlUnhookAll(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-    UNREFERENCED_PARAMETER(IrpSp);
-    /* 仅解锁状态允许移除钩子 */
-    if (LockIsLocked()) {
+    PCWSTR password = NULL;
+    NTSTATUS status;
+    if (!GshGetPasswordInput(Irp, IrpSp, &password)) {
         Irp->IoStatus.Information = 0;
         return STATUS_ACCESS_DENIED;
     }
-    HookRestoreAll();
+    status = LockDoUnlock(password);
     Irp->IoStatus.Information = 0;
-    return STATUS_SUCCESS;
+    return status;
 }
 
 /* ---- IOCTL: 获取已 hook 列表 ---- */
@@ -406,15 +428,25 @@ static NTSTATUS GshIoctlLock(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 /* ---- IOCTL: UNLOCK（需密码） ---- */
 static NTSTATUS GshIoctlUnlock(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-    ULONG inLen = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
-    if (inLen < sizeof(WCHAR)) {
+    PCWSTR password = NULL;
+    NTSTATUS status;
+    if (!GshGetPasswordInput(Irp, IrpSp, &password)) {
         Irp->IoStatus.Information = 0;
-        return STATUS_BUFFER_TOO_SMALL;
+        return STATUS_ACCESS_DENIED;
     }
-    PCWSTR password = (PCWSTR)Irp->AssociatedIrp.SystemBuffer;
-    NTSTATUS status = LockDoUnlock(password);
+    status = LockDoUnlock(password);
     Irp->IoStatus.Information = 0;
     return status;
+}
+
+/* ---- IOCTL: VERIFY_PASS（仅校验密码，不改变锁状态） ---- */
+static NTSTATUS GshIoctlVerifyPass(PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    PCWSTR password = NULL;
+    Irp->IoStatus.Information = 0;
+    if (!GshGetPasswordInput(Irp, IrpSp, &password))
+        return STATUS_ACCESS_DENIED;
+    return LockCheckPassword(password) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
 /* ---- IOCTL: SET_PASS（有密码需旧密码，无密码直接设置） ---- */
@@ -426,7 +458,17 @@ static NTSTATUS GshIoctlSetPass(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         return STATUS_BUFFER_TOO_SMALL;
     }
     PGSH_PASSWORD_INPUT input = (PGSH_PASSWORD_INPUT)Irp->AssociatedIrp.SystemBuffer;
-    NTSTATUS status = LockSetPassword(input->OldPassword, input->NewPassword);
+    BOOLEAN oldTerminated = FALSE, newTerminated = FALSE;
+    NTSTATUS status;
+    for (ULONG i = 0; i < GSH_MAX_PASS_LEN; i++) {
+        if (input->OldPassword[i] == 0) oldTerminated = TRUE;
+        if (input->NewPassword[i] == 0) newTerminated = TRUE;
+    }
+    if (!oldTerminated || !newTerminated) {
+        Irp->IoStatus.Information = 0;
+        return STATUS_INVALID_PARAMETER;
+    }
+    status = LockSetPassword(input->OldPassword, input->NewPassword);
     Irp->IoStatus.Information = 0;
     return status;
 }
@@ -434,13 +476,13 @@ static NTSTATUS GshIoctlSetPass(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 /* ---- IOCTL: RM_PASS（需当前密码） ---- */
 static NTSTATUS GshIoctlRmPass(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-    ULONG inLen = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
-    if (inLen < sizeof(WCHAR)) {
+    PCWSTR password = NULL;
+    NTSTATUS status;
+    if (!GshGetPasswordInput(Irp, IrpSp, &password)) {
         Irp->IoStatus.Information = 0;
-        return STATUS_BUFFER_TOO_SMALL;
+        return STATUS_ACCESS_DENIED;
     }
-    PCWSTR password = (PCWSTR)Irp->AssociatedIrp.SystemBuffer;
-    NTSTATUS status = LockRemovePassword(password);
+    status = LockRemovePassword(password);
     Irp->IoStatus.Information = 0;
     return status;
 }
@@ -448,18 +490,13 @@ static NTSTATUS GshIoctlRmPass(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 /* ---- IOCTL: SHUTDOWN_NOW（需解锁 + 密码，强制关机） ---- */
 static NTSTATUS GshIoctlShutdownNow(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-    ULONG inLen = IrpSp->Parameters.DeviceIoControl.InputBufferLength;
-    if (inLen < sizeof(WCHAR)) {
-        Irp->IoStatus.Information = 0;
-        return STATUS_BUFFER_TOO_SMALL;
-    }
+    PCWSTR password = NULL;
     /* 必须处于解锁状态 */
     if (LockIsLocked()) {
         Irp->IoStatus.Information = 0;
         return STATUS_ACCESS_DENIED;
     }
-    PCWSTR password = (PCWSTR)Irp->AssociatedIrp.SystemBuffer;
-    if (!LockCheckPassword(password)) {
+    if (!GshGetPasswordInput(Irp, IrpSp, &password) || !LockCheckPassword(password)) {
         Irp->IoStatus.Information = 0;
         return STATUS_ACCESS_DENIED;
     }
@@ -499,10 +536,14 @@ static NTSTATUS GshIoctlQueryLockStatus(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     return STATUS_SUCCESS;
 }
 
-/* ---- IOCTL: REQUEST_EXIT（通知 BgSrv 退出） ---- */
+/* ---- IOCTL: REQUEST_EXIT（通知 BgSrv 退出；必须提供当前密码） ---- */
 static NTSTATUS GshIoctlRequestExit(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-    UNREFERENCED_PARAMETER(IrpSp);
+    PCWSTR password = NULL;
+    if (!GshGetPasswordInput(Irp, IrpSp, &password) || !LockCheckPassword(password)) {
+        Irp->IoStatus.Information = 0;
+        return STATUS_ACCESS_DENIED;
+    }
     g_ExitRequested = TRUE;
     DbgPrintEx(0, 0, "[GSH] Exit requested by client.\n");
     Irp->IoStatus.Information = 0;

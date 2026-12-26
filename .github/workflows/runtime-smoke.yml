@@ -65,6 +65,14 @@ jobs:
         shell: pwsh
         run: ./ci/runtime-smoke.ps1 -OnlyDriver GlobalShutdownHook -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-gsh"
 
+      - name: Validate GSH password gates
+        if: matrix.scenario == 'unload'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" gsh-auth
+          if ($LASTEXITCODE -ne 0) { throw "GSH password gate validation failed with exit $LASTEXITCODE" }
+
       - name: Upload GSH runtime evidence
         if: always() && matrix.scenario == 'unload'
         uses: actions/upload-artifact@v6

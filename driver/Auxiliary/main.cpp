@@ -44,6 +44,74 @@ static PVOID g_pNtInitiatePowerAction = NULL;
 static volatile LONG g_BlockedCount = 0;
 static HANDLE g_BgSrvPid = NULL;
 static volatile bool g_Quitting = false;
+
+/* Password gate for destructive Auxiliary operations (SET_QUITTING / ARM_SHUTDOWN).
+ * The authoritative password hash lives in GlobalShutdownHook.sys and is mirrored
+ * to HKLM\SOFTWARE\GlobalShutdownHook\PasswordHash. */
+#define AUX_FNV1A_64_OFFSET 0xcbf29ce484222325ULL
+#define AUX_FNV1A_64_PRIME  0x100000001b3ULL
+static ULONG64 AuxHashPassword(PCWSTR Password)
+{
+    ULONG64 hash = AUX_FNV1A_64_OFFSET;
+    if (!Password) return 0;
+    while (Password[0] != 0) {
+        PUCHAR bytes = (PUCHAR)Password;
+        for (int i = 0; i < (int)sizeof(WCHAR); i++) {
+            hash ^= bytes[i];
+            hash *= AUX_FNV1A_64_PRIME;
+        }
+        Password++;
+    }
+    if (hash == 0) hash = 1;
+    return hash;
+}
+
+static ULONG64 AuxGetSharedPasswordHash(VOID)
+{
+    ULONG64 value = 0xFFFFFFFFFFFFFFFFULL;
+    ULONG64 defaultValue = 0xFFFFFFFFFFFFFFFFULL;
+    RTL_QUERY_REGISTRY_TABLE table[2];
+    NTSTATUS status;
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"PasswordHash";
+    table[0].EntryContext = &value;
+    table[0].DefaultType = REG_QWORD;
+    table[0].DefaultData = &defaultValue;
+    table[0].DefaultLength = sizeof(defaultValue);
+    status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+                                    L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                                    table, NULL, NULL);
+    if (!NT_SUCCESS(status) || value == 0xFFFFFFFFFFFFFFFFULL) {
+#ifdef NDEBUG
+        return AuxHashPassword(L"FuckingShit");
+#else
+        return 0;
+#endif
+    }
+    return value;
+}
+
+static BOOLEAN AuxValidatePassword(PVOID Buffer, ULONG Length)
+{
+    PCWSTR password = (PCWSTR)Buffer;
+    ULONG chars;
+    BOOLEAN terminated = FALSE;
+    ULONG64 expected;
+    if (!Buffer || Length < sizeof(WCHAR)) return FALSE;
+    chars = Length / sizeof(WCHAR);
+    if (chars > 64) chars = 64;
+    for (ULONG i = 0; i < chars; i++) {
+        if (password[i] == 0) {
+            terminated = TRUE;
+            break;
+        }
+    }
+    if (!terminated) return FALSE;
+    expected = AuxGetSharedPasswordHash();
+    if (expected == 0) return FALSE;
+    return AuxHashPassword(password) == expected;
+}
 static PDEVICE_OBJECT g_DeviceObject = NULL;
 static UNICODE_STRING g_DosDeviceName;
 
@@ -1457,15 +1525,31 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
 
     case IOCTL_AUX_SET_QUITTING:
+    {
+        ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+        if (!AuxValidatePassword(Irp->AssociatedIrp.SystemBuffer, inLen)) {
+            DbgPrintEx(0, 0, "[Auxiliary] SET_QUITTING denied: password required\n");
+            status = STATUS_ACCESS_DENIED;
+            break;
+        }
         g_Quitting = true;
         DbgPrintEx(0, 0, "[Auxiliary] QUITTING state set - all blocks disabled\n");
         break;
+    }
 
     case IOCTL_AUX_ARM_SHUTDOWN:
+    {
+        ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+        if (!AuxValidatePassword(Irp->AssociatedIrp.SystemBuffer, inLen)) {
+            DbgPrintEx(0, 0, "[Auxiliary] ARM_SHUTDOWN denied: password required\n");
+            status = STATUS_ACCESS_DENIED;
+            break;
+        }
         g_ShutdownArmTime = KeQueryInterruptTime();
         InterlockedExchange(&g_ShutdownPassthrough, 2);
         DbgPrintEx(0, 0, "[Auxiliary] Shutdown passthrough armed (2 attempts, 10s window)\n");
         break;
+    }
 
     case IOCTL_AUX_GET_UNLOAD_STAGE:
     {
