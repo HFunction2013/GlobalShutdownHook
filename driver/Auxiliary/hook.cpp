@@ -195,6 +195,10 @@ namespace KHook
         // 我们的替换函数,针对的是Win 1919往上的系统
         __int64 ReadRealHvlGetQpcBias()
         {
+                // Call the original HvlGetQpcBias implementation so the exact
+                // per-build HV reference page layout is preserved.
+                if (m_OriginalHvlGetQpcBias)
+                        return m_OriginalHvlGetQpcBias();
                 if (m_HvlpReferenceTscPage && *((unsigned long long*)m_HvlpReferenceTscPage) != 0)
                         return *((unsigned long long*)(*((unsigned long long*)m_HvlpReferenceTscPage)) + 3);
                 return 0;
