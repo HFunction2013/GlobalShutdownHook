@@ -281,7 +281,7 @@ static int CmdUnhook(HANDLE hDriver)
     DWORD bytesReturned;
     ReadPassword("Enter password to unhook: ", password, GSH_MAX_PASS_LEN);
     if (!DeviceIoControl(hDriver, IOCTL_GSH_UNHOOK_ALL,
-                         password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                         password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                          NULL, 0, &bytesReturned, NULL))
     {
         DWORD err = GetLastError();
@@ -486,6 +486,7 @@ static void PrintHelp(const char *progName)
 /* ---- main ---- */
 /* 新命令前向声明（定义在文件末尾） */
 static int CmdLock(HANDLE hDriver);
+static void ReadPassword(const char *prompt, WCHAR *buf, int bufLen);
 static int CmdUnlock(HANDLE hDriver);
 static int CmdSetPass(HANDLE hDriver);
 static int CmdRmPass(HANDLE hDriver);
@@ -674,9 +675,9 @@ static int CmdUnlock(HANDLE hDriver)
     WCHAR password[GSH_MAX_PASS_LEN];
     DWORD bytesReturned = 0;
     ReadPassword("Enter password: ", password, GSH_MAX_PASS_LEN);
-    DBG_PRINT("Attempting unlock with password length=%d", wcslen(password));
+    DBG_PRINT("Attempting unlock with password length=%d", (int)wcslen(password));
     if (!DeviceIoControl(hDriver, IOCTL_GSH_UNLOCK,
-                         password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                         password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                          NULL, 0, &bytesReturned, NULL))
     {
         DWORD err = GetLastError();
@@ -742,10 +743,10 @@ static int CmdRmPass(HANDLE hDriver)
     DBG_PRINT("CmdRmPass called");
     WCHAR password[GSH_MAX_PASS_LEN];
     ReadPassword("Enter current password: ", password, GSH_MAX_PASS_LEN);
-    DBG_PRINT("Sending IOCTL_GSH_RM_PASS with password length=%d", wcslen(password));
+    DBG_PRINT("Sending IOCTL_GSH_RM_PASS with password length=%d", (int)wcslen(password));
     DWORD bytesReturned;
     if (!DeviceIoControl(hDriver, IOCTL_GSH_RM_PASS,
-                         password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                         password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                          NULL, 0, &bytesReturned, NULL))
     {
         DWORD err = GetLastError();
@@ -803,7 +804,7 @@ static int CmdShutdownNow(HANDLE hDriver)
         {
             DWORD br = 0;
             if (!DeviceIoControl(hAux, IOCTL_AUX_ARM_SHUTDOWN,
-                                 password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                                 password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                                  NULL, 0, &br, NULL))
             {
                 fprintf(stderr, "SHUTDOWN_NOW failed: Auxiliary rejected password: %lu\n", GetLastError());
@@ -814,10 +815,10 @@ static int CmdShutdownNow(HANDLE hDriver)
         }
     }
 
-    DBG_PRINT("Sending IOCTL_GSH_SHUTDOWN_NOW with password length=%d", wcslen(password));
+    DBG_PRINT("Sending IOCTL_GSH_SHUTDOWN_NOW with password length=%d", (int)wcslen(password));
     DWORD bytesReturned;
     if (!DeviceIoControl(hDriver, IOCTL_GSH_SHUTDOWN_NOW,
-                         password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                         password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                          NULL, 0, &bytesReturned, NULL))
     {
         DWORD err = GetLastError();
@@ -1220,7 +1221,7 @@ static int CmdQuit(HANDLE hDriver)
     }
     ReadPassword("Enter password to quit: ", password, GSH_MAX_PASS_LEN);
     if (!DeviceIoControl(hDriver, IOCTL_GSH_UNLOCK,
-                         password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                         password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                          NULL, 0, &bytesReturned, NULL))
     {
         fprintf(stderr, "QUIT failed: wrong password: %lu\n", GetLastError());
@@ -1233,7 +1234,7 @@ static int CmdQuit(HANDLE hDriver)
     /* 2. 删除所有 Hook（需同一密码） */
     DBG_PRINT("Step 2/6: Removing all hooks");
     if (!DeviceIoControl(hDriver, IOCTL_GSH_UNHOOK_ALL,
-                         password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                         password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                          NULL, 0, &bytesReturned, NULL))
     {
         fprintf(stderr, "[WARN] UNHOOK_ALL failed: %lu (continuing to unload driver)\n", GetLastError());
@@ -1256,7 +1257,7 @@ static int CmdQuit(HANDLE hDriver)
             DBG_PRINT("GSH device opened for exit request, handle=0x%p", hGsh);
             DWORD bytes = 0;
             BOOL ioctlResult = DeviceIoControl(hGsh, IOCTL_GSH_REQUEST_EXIT,
-                                               password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                                               password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                                                NULL, 0, &bytes, NULL);
             DBG_PRINT("IOCTL_GSH_REQUEST_EXIT returned %d, error=%lu", ioctlResult, GetLastError());
             CloseHandle(hGsh);
@@ -1317,7 +1318,7 @@ static int CmdQuit(HANDLE hDriver)
         DBG_PRINT("Auxiliary device opened, handle=0x%p", hAux);
         DWORD auxBytes = 0;
         BOOL ioctlResult = DeviceIoControl(hAux, IOCTL_AUX_SET_QUITTING,
-                                           password, (DWORD)(wcslen(password) + 1) * sizeof(WCHAR),
+                                           password, (DWORD)((int)wcslen(password) + 1) * sizeof(WCHAR),
                                            NULL, 0, &auxBytes, NULL);
         DBG_PRINT("IOCTL_AUX_SET_QUITTING returned %d, error=%lu", ioctlResult, GetLastError());
         CloseHandle(hAux);
