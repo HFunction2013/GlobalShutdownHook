@@ -193,22 +193,27 @@ namespace KHook
         }
 
         // 我们的替换函数,针对的是Win 1919往上的系统
+        __int64 ReadRealHvlGetQpcBias()
+        {
+                if (m_HvlpReferenceTscPage && *((unsigned long long*)m_HvlpReferenceTscPage) != 0)
+                        return *((unsigned long long*)(*((unsigned long long*)m_HvlpReferenceTscPage)) + 3);
+                return 0;
+        }
+
         EXTERN_C __int64 FakeHvlGetQpcBias()
         {
-                if (!EnterHookCallback()) return 0;
-                // 我们的过滤函数
+                // While Stop() is waiting for the detect thread, the hook pointer
+                // is still installed. Returning 0 because m_Stopping blocks
+                // EnterHookCallback freezes QPC/timers and deadlocks that wait.
+                if (m_Stopping)
+                        return ReadRealHvlGetQpcBias();
+                if (!EnterHookCallback())
+                        return ReadRealHvlGetQpcBias();
+                // Our filter callback.
                 SelfGetCpuClock();
-
-                // 这里是真正HvlGetQpcBias做的事情
-                 //物理机上 HvlpReferenceTscPage指针值为空
-                if (*((unsigned long long*)m_HvlpReferenceTscPage) != 0)
-                {
-                        __int64 result = *((unsigned long long*)(*((unsigned long long*)m_HvlpReferenceTscPage)) + 3);
-                        LeaveHookCallback();
-                        return result;
-                }
+                __int64 result = ReadRealHvlGetQpcBias();
                 LeaveHookCallback();
-                return 0;
+                return result;
         }
 
         // 检测例程
