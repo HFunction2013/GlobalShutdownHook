@@ -319,66 +319,62 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
         if (logFile) { std::fprintf(logFile, "%s\n", line.c_str()); std::fflush(logFile); }
     };
     emit("Unload cycle: start");
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) {
-        char b[128]; std::snprintf(b, sizeof(b), "OpenSCManager failed err=%lu", GetLastError());
+    /* Never call ControlService on this thread: the SCM blocks that call
+     * until DriverUnload returns. Launch sc.exe in a child and poll with a
+     * bounded RDTSC window so a stuck unload cannot hang the CI step. */
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    wchar_t cmd[] = L"sc.exe stop GshCiAuxiliary";
+    BOOL launched = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (!launched) {
+        char b[128]; std::snprintf(b, sizeof(b), "Unload cycle: CreateProcess sc failed err=%lu", GetLastError());
         emit(b); if (logFile) std::fclose(logFile); return 2;
     }
-    SC_HANDLE svc = OpenServiceW(scm, L"GshCiAuxiliary", SERVICE_STOP | SERVICE_QUERY_STATUS);
-    if (!svc) {
-        char b[128]; std::snprintf(b, sizeof(b), "OpenService failed err=%lu", GetLastError());
-        emit(b); CloseServiceHandle(scm); if (logFile) std::fclose(logFile); return 2;
-    }
-    SERVICE_STATUS_PROCESS status = {};
-    DWORD needed = 0;
-    QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&status, sizeof(status), &needed);
-    {
-        char b[192]; std::snprintf(b, sizeof(b), "Unload cycle: initial state=%lu checkpoint=%lu before ControlService",
-            status.dwCurrentState, status.dwCheckPoint);
-        emit(b);
-    }
-    SERVICE_STATUS stopStatus = {};
-    BOOL controlOk = ControlService(svc, SERVICE_CONTROL_STOP, &stopStatus);
-    DWORD controlErr = controlOk ? 0 : GetLastError();
-    {
-        char b[192]; std::snprintf(b, sizeof(b), "Unload cycle: ControlService stop ok=%d err=%lu",
-            controlOk ? 1 : 0, controlErr);
-        emit(b);
-    }
+    if (pi.hThread) CloseHandle(pi.hThread);
+    emit("Unload cycle: sc stop child launched");
     unsigned long long start = __rdtsc();
     unsigned long long lastEmit = 0;
     DWORD lastState = 0xFFFFFFFF, lastUnload = 0xFFFFFFFF, lastKstop = 0xFFFFFFFF;
+    int lastChild = -1;
     for (;;) {
         unsigned long long now = __rdtsc();
-        SERVICE_STATUS_PROCESS ss = {};
-        DWORD sn = 0;
-        BOOL q = QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ss, sizeof(ss), &sn);
-        DWORD qerr = q ? 0 : GetLastError();
-        DWORD state = q ? ss.dwCurrentState : 0xFFFFFFFF;
+        DWORD state = 0;
+        DWORD qerr = 0;
         DWORD unload = 0xFFFFFFFF, kstop = 0xFFFFFFFF;
         ReadRegDword(L"AuxiliaryDriverUnloadStage", &unload);
         ReadRegDword(L"AuxiliaryKHookStopStage", &kstop);
-        bool changed = state != lastState || unload != lastUnload || kstop != lastKstop;
+        bool childExited = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+        DWORD childCode = 0;
+        if (childExited) GetExitCodeProcess(pi.hProcess, &childCode);
+        int childState = childExited ? (int)childCode : 0;
+        bool changed = state != lastState || unload != lastUnload || kstop != lastKstop || childState != lastChild;
         if (changed || (now - lastEmit) > cyclesPerSecond) {
-            char head[240];
+            char head[280];
             double elapsed = double(now - start) / double(cyclesPerSecond);
             std::snprintf(head, sizeof(head),
-                "Unload cycle t=%.1fs state=%lu qerr=%lu unload=%lu kstop=%lu",
-                elapsed, state, qerr, unload, kstop);
+                "Unload cycle t=%.1fs state=%lu qerr=%lu unload=%lu kstop=%lu childExited=%d childExit=%lu",
+                elapsed, state, qerr, unload, kstop, childExited ? 1 : 0, childCode);
             emit(head);
-            lastEmit = now; lastState = state; lastUnload = unload; lastKstop = kstop;
+            lastEmit = now; lastState = state; lastUnload = unload; lastKstop = kstop; lastChild = childState;
         }
-        if (state == SERVICE_STOPPED && unload == 3) {
-            emit("Unload cycle: PASS service stopped and unload stage 3 reached");
-            CloseServiceHandle(svc); CloseServiceHandle(scm);
+        if (unload == 3 && childExited) {
+            char b[160]; std::snprintf(b, sizeof(b), "Unload cycle: PASS unload=3 childExit=%lu", childCode);
+            emit(b);
+            CloseHandle(pi.hProcess);
             if (logFile) std::fclose(logFile);
-            return 0;
+            return childCode == 0 ? 0 : 1;
         }
         if (now - start > (unsigned long long)timeoutSeconds * cyclesPerSecond) {
-            char b[192]; std::snprintf(b, sizeof(b),
-                "Unload cycle: TIMEOUT state=%lu unload=%lu kstop=%lu", state, unload, kstop);
+            char b[220]; std::snprintf(b, sizeof(b),
+                "Unload cycle: TIMEOUT state=%lu unload=%lu kstop=%lu childExited=%d childExit=%lu",
+                state, unload, kstop, childExited ? 1 : 0, childCode);
             emit(b);
-            CloseServiceHandle(svc); CloseServiceHandle(scm);
+            TerminateProcess(pi.hProcess, 124);
+            CloseHandle(pi.hProcess);
             if (logFile) std::fclose(logFile);
             return 124;
         }

@@ -112,6 +112,25 @@ jobs:
         timeout-minutes: 3
         run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
 
+      - name: Capture Auxiliary hook heartbeat before unload
+        if: matrix.scenario == 'unload'
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/heartbeat"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/heartbeat-before.txt"
+          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" spin-wait 5
+          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/heartbeat-after-5s.txt"
+
+      - name: Upload Auxiliary hook heartbeat
+        if: always() && matrix.scenario == 'unload'
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-auxiliary-heartbeat-unload
+          path: runtime-smoke-auxiliary-probe/heartbeat/
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Diagnose Auxiliary unload stage after QUITTING
         if: matrix.scenario == 'unload'
         shell: pwsh
