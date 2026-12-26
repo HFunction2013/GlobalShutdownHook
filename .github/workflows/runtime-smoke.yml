@@ -102,6 +102,7 @@ jobs:
       - name: Probe Auxiliary terminate filtering
         if: matrix.scenario == 'unload'
         shell: pwsh
+        timeout-minutes: 3
         run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
 
       - name: Diagnose Auxiliary unload stage after QUITTING
@@ -113,48 +114,25 @@ jobs:
         run: |
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          function Mark([string]$Text) {
-            $Text | Tee-Object -FilePath "$out/markers.txt" -Append
-            gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body $Text
-          }
-          Mark 'Unload validation: before registry key creation'
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
-          Mark 'Unload validation: starting sc stop'
+          'Unload validation: starting sc stop' | Tee-Object -FilePath "$out/markers.txt" -Append
           $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
-          Mark 'Unload validation: sc stop process launched'
-          # Do not call WaitForExit(timeout) or Start-Sleep here: if the driver
-          # unload corrupts QPC/timers, timer waits hang before any diagnostics
-          # can be reported. HasExited uses a zero-timeout wait; CPU spin paces polling.
-          $checkpoints = @(2, 8, 20, 50, 100, 200, 399)
-          for ($spin = 0; $spin -lt 400; $spin++) {
-            for ($i = 0; $i -lt 150000; $i++) { $null = $i }
-            if ($stop.HasExited -or ($spin -in $checkpoints)) {
-              $snap = reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Out-String
-              $svc = sc.exe query GshCiAuxiliary 2>&1 | Out-String
-              $state = if ($stop.HasExited) { "exited=$($stop.ExitCode)" } else { 'running' }
-              Mark "Unload validation diag spin=$spin $state; reg: $snap; svc: $svc"
-              if ($stop.HasExited) { break }
-            }
+          # The native watchdog uses RDTSC (not QPC/timers), polls the driver's
+          # registry stage values, appends a log, and posts updates to issue #13
+          # via fire-and-forget gh child processes. No PowerShell timer waits.
+          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" watch-unload $stop.Id 30 "$out/unload-watchdog.txt"
+          $watchExit = $LASTEXITCODE
+          if ($watchExit -ne 0) {
+            throw "Auxiliary unload watchdog failed with exit code $watchExit"
           }
-          if (-not $stop.HasExited) {
-            reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object -FilePath "$out/stage-timeout.txt"
-            Mark 'Unload validation: sc stop did not exit within bounded spin budget'
-            throw 'Auxiliary unload timed out'
-          }
-          $stop.WaitForExit()
           $snapshot = reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Out-String
           $snapshot | Tee-Object -FilePath "$out/stage-final.txt"
           $service = sc.exe query GshCiAuxiliary 2>&1 | Out-String
           $service | Tee-Object -FilePath "$out/service-final.txt"
-          if ($stop.ExitCode -ne 0) {
-            Mark "Unload validation: sc stop failed with exit code $($stop.ExitCode)"
-            throw "Auxiliary unload failed: $($stop.ExitCode)"
-          }
           if ($service -notmatch 'STOPPED') {
-            Mark 'Unload validation: service did not reach STOPPED'
             throw 'Auxiliary service did not reach STOPPED'
           }
-          Mark "Unload validation: sc stop exited 0 and service is STOPPED; $snapshot"
+          'Unload validation: sc stop exited 0 and service is STOPPED' | Tee-Object -FilePath "$out/markers.txt" -Append
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()

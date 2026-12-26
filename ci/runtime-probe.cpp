@@ -4,8 +4,172 @@
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
+#include <cstdarg>
+#include <string>
+#include <intrin.h>
+#include <cstdlib>
 #include "../driver/GlobalShutdownHook/gsh_common.h"
 #include "../driver/Auxiliary/Auxiliary.h"
+
+
+static std::string Narrow(const wchar_t* w) {
+    if (!w) return std::string();
+    int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return std::string();
+    std::string out(len - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, &out[0], len - 1, nullptr, nullptr);
+    return out;
+}
+
+static std::wstring Widen(const char* s) {
+    if (!s) return std::wstring();
+    int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (len <= 1) return std::wstring();
+    std::wstring out(len - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, &out[0], len - 1);
+    return out;
+}
+
+// Fire-and-forget issue comment. Never waits on the child, so a blocked
+// network/timer path cannot freeze the probe.
+static void SpawnGhComment(int issue, const std::string& message) {
+    std::string clean;
+    for (unsigned char c : message) {
+        if (c == '\r' || c == '\n') clean.push_back(' ');
+        else if (c == '"') clean.push_back('\'');
+        else if (c < 0x20) continue;
+        else clean.push_back((char)c);
+    }
+    if (clean.size() > 900) clean.resize(900);
+    std::string cmdStr = "gh.exe issue comment " + std::to_string(issue) +
+        " --repo HFunction2013/GlobalShutdownHook --body \"" + clean + "\"";
+    std::wstring cmd = Widen(cmdStr.c_str());
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static void LogIssue(int issue, const char* fmt, ...) {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    std::printf("%s\n", buf);
+    std::fflush(stdout);
+    if (issue > 0) SpawnGhComment(issue, buf);
+}
+
+static bool ReadRegDword(const wchar_t* name, DWORD* value) {
+    DWORD data = 0, size = sizeof(data), type = 0;
+    LONG rc = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\GlobalShutdownHook",
+                           name, RRF_RT_REG_DWORD, &type, &data, &size);
+    if (rc != ERROR_SUCCESS) return false;
+    *value = data;
+    return true;
+}
+
+static bool ReadRegQword(const wchar_t* name, unsigned long long* value) {
+    unsigned long long data = 0;
+    DWORD size = sizeof(data), type = 0;
+    LONG rc = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\GlobalShutdownHook",
+                           name, RRF_RT_REG_QWORD | RRF_RT_REG_BINARY | RRF_RT_REG_DWORD,
+                           &type, &data, &size);
+    if (rc != ERROR_SUCCESS) return false;
+    *value = data;
+    return true;
+}
+
+static std::string FormatSnapshot() {
+    DWORD unload = 0xFFFFFFFF, kstop = 0xFFFFFFFF;
+    unsigned long long before = 0, after = 0, delta = 0, lock = 0, lockVal = 0, c1 = 0, c2 = 0;
+    bool hu = ReadRegDword(L"AuxiliaryDriverUnloadStage", &unload);
+    bool hk = ReadRegDword(L"AuxiliaryKHookStopStage", &kstop);
+    bool hb = ReadRegQword(L"AuxQpcBefore", &before);
+    bool ha = ReadRegQword(L"AuxQpcAfter", &after);
+    bool hd = ReadRegQword(L"AuxQpcDelta", &delta);
+    bool hl = ReadRegQword(L"AuxLockAddress", &lock);
+    bool hv = ReadRegQword(L"AuxLockValue", &lockVal);
+    bool h1 = ReadRegQword(L"AuxLockCandidate1", &c1);
+    bool h2 = ReadRegQword(L"AuxLockCandidate2", &c2);
+    char buf[1024];
+    std::snprintf(buf, sizeof(buf),
+        "stage: unload=%s%lu kstop=%s%lu qpc(before=%s%llX after=%s%llX delta=%s%lld) lock(addr=%s%llX val=%s%llX c1=%s%llX c2=%s%llX)",
+        hu ? "" : "?", hu ? unload : 0, hk ? "" : "?", hk ? kstop : 0,
+        hb ? "" : "?", hb ? before : 0, ha ? "" : "?", ha ? after : 0,
+        hd ? "" : "?", hd ? (long long)delta : 0,
+        hl ? "" : "?", hl ? lock : 0, hv ? "" : "?", hv ? lockVal : 0,
+        h1 ? "" : "?", h1 ? c1 : 0, h2 ? "" : "?", h2 ? c2 : 0);
+    return buf;
+}
+
+static int WatchUnloadProcess(DWORD scPid, int timeoutSeconds, const char* logPath) {
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, scPid);
+    FILE* logFile = nullptr;
+    if (logPath && *logPath) {
+        fopen_s(&logFile, logPath, "a");
+    }
+    auto emit = [&](const std::string& line) {
+        std::printf("%s\n", line.c_str());
+        std::fflush(stdout);
+        if (logFile) { std::fprintf(logFile, "%s\n", line.c_str()); std::fflush(logFile); }
+        SpawnGhComment(13, line);
+    };
+
+    unsigned long long start = __rdtsc();
+    unsigned long long last = start;
+    unsigned long long lastEmit = 0;
+    DWORD lastUnload = 0xFFFFFFFF, lastKstop = 0xFFFFFFFF;
+    bool reportedExit = false;
+    emit("Unload watchdog start: " + FormatSnapshot());
+    for (;;) {
+        unsigned long long now = __rdtsc();
+        DWORD unload = 0xFFFFFFFF, kstop = 0xFFFFFFFF;
+        ReadRegDword(L"AuxiliaryDriverUnloadStage", &unload);
+        ReadRegDword(L"AuxiliaryKHookStopStage", &kstop);
+        bool exited = process && WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        DWORD exitCode = 0;
+        if (exited) GetExitCodeProcess(process, &exitCode);
+
+        bool changed = (unload != lastUnload || kstop != lastKstop);
+        if (changed || (now - lastEmit) > cyclesPerSecond / 2) {
+            char head[160];
+            double elapsed = double(now - start) / double(cyclesPerSecond ? cyclesPerSecond : 2500000000ULL);
+            std::snprintf(head, sizeof(head), "Unload diag t=%.1fs exited=%d exit=%lu ", elapsed, exited ? 1 : 0, exitCode);
+            emit(std::string(head) + FormatSnapshot());
+            lastEmit = now;
+            lastUnload = unload;
+            lastKstop = kstop;
+        }
+        if (exited) {
+            char head[160];
+            std::snprintf(head, sizeof(head), "Unload watchdog: sc stop exited exit=%lu ", exitCode);
+            emit(std::string(head) + FormatSnapshot());
+            if (logFile) std::fclose(logFile);
+            return exitCode == 0 ? 0 : 1;
+        }
+        unsigned long long timeoutCycles =
+            (unsigned long long)timeoutSeconds * (cyclesPerSecond ? cyclesPerSecond : 2500000000ULL);
+        if (now - start > timeoutCycles) {
+            emit("Unload watchdog TIMEOUT after bounded wait: " + FormatSnapshot());
+            if (logFile) std::fclose(logFile);
+            return 124;
+        }
+        if ((now - last) < 200000) {
+            for (volatile int spin = 0; spin < 1000; ++spin) {}
+        } else {
+            last = now;
+            SwitchToThread();
+        }
+    }
+}
 
 static bool SendAux(DWORD code, void* input = nullptr, DWORD inputSize = 0) {
     HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
@@ -41,7 +205,7 @@ static bool QueryDkomDiag() {
                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (device == INVALID_HANDLE_VALUE) {
-        std::printf("DKOM diag open failed: %lu\n", GetLastError());
+        LogIssue(15, "DKOM diag open failed: %lu", GetLastError());
         return false;
     }
     AUX_DKOM_DIAG diag = {};
@@ -50,7 +214,7 @@ static bool QueryDkomDiag() {
                               &diag, sizeof(diag), &returned, nullptr);
     DWORD error = GetLastError();
     CloseHandle(device);
-    std::printf("DKOM diag ok=%d error=%lu ready=%lu lock=%llX value=%llX candidates=%lu c1=%llX c2=%llX linksOffset=%ld\n",
+    LogIssue(15, "DKOM diag ok=%d error=%lu ready=%lu lock=%llX value=%llX candidates=%lu c1=%llX c2=%llX linksOffset=%ld",
                 ok, error, diag.LockReady, diag.LockAddress, diag.LockValue,
                 diag.CandidateCount, diag.Candidate1, diag.Candidate2, diag.LinksOffset);
     return ok != FALSE;
@@ -60,6 +224,13 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const DWORD pid = GetCurrentProcessId();
     const char* test = argc > 1 ? argv[1] : "all";
+    if (std::strcmp(test, "watch-unload") == 0) {
+        if (argc < 3) { std::fprintf(stderr, "watch-unload requires sc process id\n"); return 2; }
+        DWORD scPid = (DWORD)std::strtoul(argv[2], nullptr, 10);
+        int timeout = argc > 3 ? std::atoi(argv[3]) : 30;
+        const char* logPath = argc > 4 ? argv[4] : nullptr;
+        return WatchUnloadProcess(scPid, timeout, logPath);
+    }
     if (std::strcmp(test, "unload-stage") == 0) {
         HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -110,16 +281,16 @@ int main(int argc, char** argv) {
     QueryDkomDiag();
     AUX_HIDE_INPUT hide = { (HANDLE)(ULONG_PTR)pid };
     for (int iteration = 0; iteration < 5; ++iteration) {
-        std::printf("DKOM iteration %d: before hide IOCTL\n", iteration + 1);
+        LogIssue(15, "DKOM iteration %d: before hide IOCTL\n", iteration + 1);
         bool hideRequest = SendAux(IOCTL_AUX_HIDE_PROCESS, &hide, sizeof(hide));
-        std::printf("DKOM iteration %d: hide IOCTL returned %d; before snapshot\n", iteration + 1, hideRequest);
+        LogIssue(15, "DKOM iteration %d: hide IOCTL returned %d; before snapshot\n", iteration + 1, hideRequest);
         bool hidden = hideRequest && !IsProcessVisible(pid);
-        std::printf("DKOM iteration %d: hidden snapshot returned %d; before unhide IOCTL\n", iteration + 1, hidden);
+        LogIssue(15, "DKOM iteration %d: hidden snapshot returned %d; before unhide IOCTL\n", iteration + 1, hidden);
         bool unhideRequest = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &hide, sizeof(hide));
-        std::printf("DKOM iteration %d: unhide IOCTL returned %d; before snapshot\n", iteration + 1, unhideRequest);
+        LogIssue(15, "DKOM iteration %d: unhide IOCTL returned %d; before snapshot\n", iteration + 1, unhideRequest);
         bool restored = unhideRequest && IsProcessVisible(pid);
-        std::printf("DKOM iteration %d: restored snapshot returned %d\n", iteration + 1, restored);
-        std::printf("DKOM iteration %d: hide=%s restore=%s\n", iteration + 1,
+        LogIssue(15, "DKOM iteration %d: restored snapshot returned %d\n", iteration + 1, restored);
+        LogIssue(15, "DKOM iteration %d: hide=%s restore=%s\n", iteration + 1,
                     hidden ? "PASS" : "FAIL", restored ? "PASS" : "FAIL");
         if (!hidden || !restored) ++failures;
     }
@@ -149,14 +320,14 @@ int main(int argc, char** argv) {
         }
         bool childRestored = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &child, sizeof(child)) &&
                              IsProcessVisible(dkomPi.dwProcessId);
-        std::printf("DKOM neighbor exits: hide=%s restore=%s\n",
+        LogIssue(15, "DKOM neighbor exits: hide=%s restore=%s\n",
                     childHidden ? "PASS" : "FAIL", childRestored ? "PASS" : "FAIL");
         if (!childHidden || !childRestored) ++failures;
         TerminateProcess(dkomPi.hProcess, 1);
         WaitForSingleObject(dkomPi.hProcess, 5000);
         CloseHandle(dkomPi.hProcess);
     } else {
-        std::printf("DKOM neighbor test child creation failed: %lu\n", GetLastError());
+        LogIssue(15, "DKOM neighbor test child creation failed: %lu\n", GetLastError());
         ++failures;
     }
 
@@ -178,12 +349,12 @@ int main(int argc, char** argv) {
                          !IsProcessVisible(pid);
         bool finalRestore = SendAux(IOCTL_AUX_UNHIDE_PROCESS, &hide, sizeof(hide)) &&
                             IsProcessVisible(pid);
-        std::printf("DKOM hidden-target exit: hide=%s wait=%s subsequent-list=%s\n",
+        LogIssue(15, "DKOM hidden-target exit: hide=%s wait=%s subsequent-list=%s\n",
                     childHidden ? "PASS" : "FAIL", waitResult == WAIT_OBJECT_0 ? "PASS" : "FAIL",
                     finalHide && finalRestore ? "PASS" : "FAIL");
         if (!childHidden || waitResult != WAIT_OBJECT_0 || !finalHide || !finalRestore) ++failures;
     } else {
-        std::printf("DKOM hidden-target child creation failed: %lu\n", GetLastError());
+        LogIssue(15, "DKOM hidden-target child creation failed: %lu\n", GetLastError());
         ++failures;
     }
     }
