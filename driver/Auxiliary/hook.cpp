@@ -516,11 +516,14 @@ if (!m_HalpOriginalCounterPatched)
                                 //分配一个同HalpPerformanceCounter一样的空间，用来替换HalpOriginalPerformanceCounter，
                                 //替换的数据中Type为 5, 倍数为基准的 10000000, 
                                 //ntoskrnl中的原逻辑为 HalpOriginalPerformanceCounter = HalpPerformanceCounter
-                                m_HalpOriginalPerformanceCounterCopy = (ULONGLONG)ExAllocatePoolWithTag(NonPagedPool, 0xFF, 'freP');
                                 if (!m_HalpOriginalPerformanceCounterCopy)
                                 {
-                                        DbgPrintEx(0, 0, "[%s] Allocate m_HalpOriginalPerformanceCounterReplace Failed!\n", __FUNCTION__);
-                                        return false;
+                                        m_HalpOriginalPerformanceCounterCopy = (ULONGLONG)ExAllocatePoolWithTag(NonPagedPool, 0xFF, 'freP');
+                                        if (!m_HalpOriginalPerformanceCounterCopy)
+                                        {
+                                                DbgPrintEx(0, 0, "[%s] Allocate m_HalpOriginalPerformanceCounterReplace Failed!\n", __FUNCTION__);
+                                                return false;
+                                        }
                                 }
                                 RtlZeroMemory((PVOID)m_HalpOriginalPerformanceCounterCopy, 0xFF);
                                 //设置基本速度，
@@ -734,6 +737,16 @@ if (!m_HalpOriginalCounterPatched)
                                 *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
                                 m_HvlpRefTimePatched = false;
                         }
+                        if (m_HalpOriginalPerformanceCounter && m_HalpOriginalCounterPatched)
+                        {
+                                *(unsigned long long*)m_HalpOriginalPerformanceCounter = m_OriginalHalpOriginalPerformanceCounter;
+                                m_HalpOriginalCounterPatched = false;
+                        }
+                        if (m_HalpPerformanceCounterType && m_HalpCounterTypePatched)
+                        {
+                                *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
+                                m_HalpCounterTypePatched = false;
+                        }
                 }
                 if (m_GetCpuClock && m_GetCpuClockPatched)
                 {
@@ -744,6 +757,18 @@ if (!m_HalpOriginalCounterPatched)
                 m_Stopping = true;
                 /* Busy wait without timers so in-flight callbacks can leave. */
                 { unsigned long long s = __rdtsc(); while ((__rdtsc() - s) < 5000000000ULL) { YieldProcessor(); } }
+                if (m_HalpOriginalPerformanceCounterCopy)
+                {
+                        ExFreePoolWithTag((PVOID)m_HalpOriginalPerformanceCounterCopy, 'freP');
+                        m_HalpOriginalPerformanceCounterCopy = 0;
+                }
+                if (m_QpcPointer && m_QpcMdl)
+                {
+                        MmUnmapLockedPages((PVOID)m_QpcPointer, m_QpcMdl);
+                        IoFreeMdl(m_QpcMdl);
+                        m_QpcPointer = NULL;
+                        m_QpcMdl = NULL;
+                }
                 return bResult;
         }
 

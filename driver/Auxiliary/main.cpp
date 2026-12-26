@@ -879,6 +879,8 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     PAUX_HIDDEN_PROCESS Record;
     PAUX_HIDDEN_PROCESS ExitingRecord = NULL;
     PAUX_HIDDEN_PROCESS* Link;
+    PEPROCESS ExitingProcess = NULL;
+    BOOLEAN exitReference = FALSE;
     BOOLEAN listLocked = FALSE;
     UNREFERENCED_PARAMETER(ParentId);
 
@@ -886,42 +888,50 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
         return;
 
     AuxLockHiddenProcesses();
+    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+    {
+        if (Record->Pid == ProcessId)
+        {
+            ExitingRecord = Record;
+            ExitingProcess = Record->Process;
+            break;
+        }
+    }
     if (g_HiddenProcesses && g_PspActiveProcessLock)
     {
+        /* Resolve the exiting process explicitly instead of assuming the
+         * notification runs in the exiting process context. */
+        if (!ExitingProcess &&
+            NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &ExitingProcess)))
+            exitReference = TRUE;
         listLocked = AuxLockActiveProcessList();
-        if (!listLocked)
+        if (listLocked)
         {
-            AuxUnlockHiddenProcesses();
-            return;
-        }
-        ExitingLinks = (PLIST_ENTRY)((PUCHAR)IoGetCurrentProcess() + g_OffsetActiveProcessLinks);
+            /* Restore an exiting target before the kernel dismantles its list entry. */
+            if (ExitingRecord && ExitingRecord->Hidden)
+                AuxRestoreHiddenRecordLocked(ExitingRecord);
 
-        /* Restore an exiting target before the kernel dismantles its list entry. */
-        for (Record = g_HiddenProcesses; Record; Record = Record->Next)
-        {
-            if (Record->Pid == ProcessId)
+            /* Saved neighbors must remain visible, live list nodes. Redirect records
+             * around this exiting node before the kernel removes it. */
+            if (ExitingProcess)
             {
-                AuxRestoreHiddenRecordLocked(Record);
-                break;
+                ExitingLinks = (PLIST_ENTRY)((PUCHAR)ExitingProcess + g_OffsetActiveProcessLinks);
+                for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+                {
+                    if (!Record->Hidden || Record->Pid == ProcessId)
+                        continue;
+                    PLIST_ENTRY HiddenLinks =
+                        (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
+                    if (Record->SavedLinks.Blink == ExitingLinks)
+                        Record->SavedLinks.Blink = ExitingLinks->Blink;
+                    if (HiddenLinks->Flink == ExitingLinks)
+                        HiddenLinks->Flink = ExitingLinks->Flink;
+                    if (HiddenLinks->Blink == ExitingLinks)
+                        HiddenLinks->Blink = ExitingLinks->Blink;
+                }
             }
+            AuxUnlockActiveProcessList(listLocked);
         }
-
-        /* Saved neighbors must remain visible, live list nodes. Redirect records
-         * around this exiting node before the kernel removes it. */
-        for (Record = g_HiddenProcesses; Record; Record = Record->Next)
-        {
-            if (!Record->Hidden || Record->Pid == ProcessId)
-                continue;
-            PLIST_ENTRY HiddenLinks =
-                (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
-            if (Record->SavedLinks.Blink == ExitingLinks)
-                Record->SavedLinks.Blink = ExitingLinks->Blink;
-            if (HiddenLinks->Flink == ExitingLinks)
-                HiddenLinks->Flink = ExitingLinks->Flink;
-            if (HiddenLinks->Blink == ExitingLinks)
-                HiddenLinks->Blink = ExitingLinks->Blink;
-        }
-        AuxUnlockActiveProcessList(listLocked);
     }
 
     Link = &g_HiddenProcesses;
@@ -937,6 +947,8 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     }
     AuxUnlockHiddenProcesses();
 
+    if (exitReference)
+        ObDereferenceObject(ExitingProcess);
     if (ExitingRecord)
     {
         ObDereferenceObject(ExitingRecord->Process);
@@ -1053,6 +1065,7 @@ static NTSTATUS AuxUnhideProcess(HANDLE pid)
 {
     PAUX_HIDDEN_PROCESS* Link;
     PAUX_HIDDEN_PROCESS Removed = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN listLocked = FALSE;
 
     if (!pid || !g_HiddenProcessesInitialized)
@@ -1073,6 +1086,7 @@ static NTSTATUS AuxUnhideProcess(HANDLE pid)
                 if (!listLocked)
                 {
                     Removed = NULL;
+                    status = STATUS_UNSUCCESSFUL;
                     break;
                 }
                 AuxRestoreHiddenRecordLocked(Removed);
@@ -1090,7 +1104,7 @@ static NTSTATUS AuxUnhideProcess(HANDLE pid)
         ObDereferenceObject(Removed->Process);
         ExFreePoolWithTag(Removed, 'AuxH');
     }
-    return STATUS_SUCCESS; /* idempotent, including an already-exited target */
+    return status; /* idempotent, including an already-exited target */
 }
 
 static VOID AuxShutdownProcessHiding(VOID)
