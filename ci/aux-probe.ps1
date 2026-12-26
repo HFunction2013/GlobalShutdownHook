@@ -22,10 +22,15 @@ function Report-DkomOutput {
     }
 }
 $p = Start-Process (Join-Path $BinaryDirectory 'RuntimeProbe.exe') -ArgumentList $Test -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -NoNewWindow
-$deadline = (Get-Date).AddSeconds(45)
-while (-not $p.WaitForExit(1000)) {
+# Avoid timer-based waits here: if a driver hooks QPC/clocks and breaks them,
+# WaitForExit(1000) never returns and no diagnostics are reported. HasExited
+# uses a zero-timeout wait and the bounded CPU loop paces polling.
+$spin = 0
+while (-not $p.HasExited) {
     Report-DkomOutput
-    if ((Get-Date) -ge $deadline) { break }
+    for ($i = 0; $i -lt 250000; $i++) { $null = $i }
+    $spin++
+    if ($spin -ge 300) { break }
 }
 Report-DkomOutput
 if (-not $p.HasExited) {

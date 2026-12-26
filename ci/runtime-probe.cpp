@@ -36,6 +36,26 @@ static bool IsProcessVisible(DWORD pid) {
     return found;
 }
 
+static bool QueryDkomDiag() {
+    HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (device == INVALID_HANDLE_VALUE) {
+        std::printf("DKOM diag open failed: %lu\n", GetLastError());
+        return false;
+    }
+    AUX_DKOM_DIAG diag = {};
+    DWORD returned = 0;
+    BOOL ok = DeviceIoControl(device, IOCTL_AUX_GET_DKOM_DIAG, nullptr, 0,
+                              &diag, sizeof(diag), &returned, nullptr);
+    DWORD error = GetLastError();
+    CloseHandle(device);
+    std::printf("DKOM diag ok=%d error=%lu ready=%lu lock=%llX value=%llX candidates=%lu c1=%llX c2=%llX linksOffset=%ld\n",
+                ok, error, diag.LockReady, diag.LockAddress, diag.LockValue,
+                diag.CandidateCount, diag.Candidate1, diag.Candidate2, diag.LinksOffset);
+    return ok != FALSE;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const DWORD pid = GetCurrentProcessId();
@@ -87,6 +107,7 @@ int main(int argc, char** argv) {
     }
 
     if (doDkom) {
+    QueryDkomDiag();
     AUX_HIDE_INPUT hide = { (HANDLE)(ULONG_PTR)pid };
     for (int iteration = 0; iteration < 5; ++iteration) {
         std::printf("DKOM iteration %d: before hide IOCTL\n", iteration + 1);

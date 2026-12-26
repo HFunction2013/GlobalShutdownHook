@@ -122,9 +122,23 @@ jobs:
           Mark 'Unload validation: starting sc stop'
           $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
           Mark 'Unload validation: sc stop process launched'
-          if (-not $stop.WaitForExit(15000)) {
+          # Do not call WaitForExit(timeout) or Start-Sleep here: if the driver
+          # unload corrupts QPC/timers, timer waits hang before any diagnostics
+          # can be reported. HasExited uses a zero-timeout wait; CPU spin paces polling.
+          $checkpoints = @(2, 8, 20, 50, 100, 200, 399)
+          for ($spin = 0; $spin -lt 400; $spin++) {
+            for ($i = 0; $i -lt 150000; $i++) { $null = $i }
+            if ($stop.HasExited -or ($spin -in $checkpoints)) {
+              $snap = reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Out-String
+              $svc = sc.exe query GshCiAuxiliary 2>&1 | Out-String
+              $state = if ($stop.HasExited) { "exited=$($stop.ExitCode)" } else { 'running' }
+              Mark "Unload validation diag spin=$spin $state; reg: $snap; svc: $svc"
+              if ($stop.HasExited) { break }
+            }
+          }
+          if (-not $stop.HasExited) {
             reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object -FilePath "$out/stage-timeout.txt"
-            Mark 'Unload validation: sc stop did not exit within 15 seconds'
+            Mark 'Unload validation: sc stop did not exit within bounded spin budget'
             throw 'Auxiliary unload timed out'
           }
           $stop.WaitForExit()

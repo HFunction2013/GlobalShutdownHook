@@ -215,6 +215,10 @@ typedef VOID (NTAPI *AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX)(PVOID PushLock, ULONG_P
 static PVOID g_PspActiveProcessLock = NULL;
 static AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX g_AcquirePushLockExclusive = NULL;
 static AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX g_ReleasePushLockExclusive = NULL;
+static ULONG_PTR g_LockCandidate1 = 0;
+static ULONG_PTR g_LockCandidate2 = 0;
+static ULONG g_LockCandidateCount = 0;
+static ULONGLONG g_LockValueAtInit = 0;
 
 static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
 {
@@ -231,7 +235,6 @@ static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
     status = ZwQuerySystemInformation(SystemModuleInformation, modules, length, 0);
     if (NT_SUCCESS(status) && modules->ulModuleCount > 0)
     {
-        /* The kernel image is the first entry returned by SystemModuleInformation. */
         PSYSTEM_MODULE_INFORMATION_ENTRY entry = &modules->Modules[0];
         if (entry->Base && entry->Size)
         {
@@ -244,9 +247,58 @@ static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
     return found;
 }
 
+static BOOLEAN AuxIsWritableImageAddress(ULONG_PTR NtBase, ULONG NtSize, ULONG_PTR Address)
+{
+    if (Address < NtBase || Address >= NtBase + NtSize)
+        return FALSE;
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)NtBase;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return FALSE;
+    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(NtBase + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return FALSE;
+    PIMAGE_SECTION_HEADER sections = IMAGE_FIRST_SECTION(nt);
+    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        ULONG_PTR sectionStart = NtBase + sections[i].VirtualAddress;
+        ULONG_PTR sectionEnd = sectionStart + sections[i].Misc.VirtualSize;
+        if (Address >= sectionStart && Address < sectionEnd)
+            return (sections[i].Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+    }
+    return FALSE;
+}
+
+/* PsActiveProcessHead is a doubly-linked LIST_ENTRY. Push-lock values are
+ * either small counts or wait-block pointers carrying state in the low bits.
+ * Reject self-consistent LIST_ENTRY heads so a busy lock cannot be mistaken
+ * for the process list head and vice versa. */
+static BOOLEAN AuxLooksLikeListHead(PVOID Target)
+{
+    BOOLEAN result = TRUE;
+    __try
+    {
+        PLIST_ENTRY entry = (PLIST_ENTRY)Target;
+        ULONG_PTR flink = (ULONG_PTR)entry->Flink;
+        if ((flink >> 48) != 0xFFFF || (flink & 0x7) != 0)
+        {
+            result = FALSE;
+        }
+        else
+        {
+            result = (((PLIST_ENTRY)flink)->Blink == entry);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = TRUE;
+    }
+    return result;
+}
+
 /* PspActiveProcessLock is not exported, but PsGetNextProcess uses it around
  * every ActiveProcessLinks traversal. Resolve the lock address from the
- * function's RIP-relative LEA operands instead of hard-coding a kernel offset. */
+ * function's RIP-relative LEA operands in writable kernel data instead of
+ * hard-coding a kernel offset. */
 static PVOID AuxFindPspActiveProcessLock(void)
 {
     ULONG_PTR ntBase = 0;
@@ -260,7 +312,6 @@ static PVOID AuxFindPspActiveProcessLock(void)
         return NULL;
 
     PVOID candidate = NULL;
-    ULONG matches = 0;
     for (ULONG offset = 0; offset < 192;)
     {
         hde64s instruction;
@@ -273,21 +324,25 @@ static PVOID AuxFindPspActiveProcessLock(void)
             PVOID target = (PVOID)((PUCHAR)fn + offset + instruction.len +
                                    (LONG)instruction.disp.disp32);
             ULONG_PTR address = (ULONG_PTR)target;
-            if (address >= ntBase && address + sizeof(ULONGLONG) <= ntBase + ntSize)
+            if (AuxIsWritableImageAddress(ntBase, ntSize, address) &&
+                (address & (sizeof(ULONG_PTR) - 1)) == 0)
             {
-                ULONGLONG value = *(volatile ULONGLONG*)target;
-                BOOLEAN looksLikeKernelPointer = ((value >> 48) == 0xFFFF);
-                BOOLEAN looksLikeListHead = looksLikeKernelPointer && ((value & 0xF) == 0);
-                if (!looksLikeListHead)
+                if (g_LockCandidateCount == 0)
+                    g_LockCandidate1 = address;
+                else if (g_LockCandidateCount == 1)
+                    g_LockCandidate2 = address;
+                g_LockCandidateCount++;
+
+                if (!AuxLooksLikeListHead(target))
                 {
-                    if (candidate == target)
-                    {
-                        matches++;
-                    }
-                    else if (!candidate)
+                    if (!candidate)
                     {
                         candidate = target;
-                        matches = 1;
+                        g_LockValueAtInit = *(volatile ULONGLONG*)target;
+                    }
+                    else if (candidate == target)
+                    {
+                        /* Same lock referenced by acquire and release paths. */
                     }
                 }
             }
@@ -296,7 +351,8 @@ static PVOID AuxFindPspActiveProcessLock(void)
     }
     if (!candidate)
     {
-        DbgPrintEx(0, 0, "[Auxiliary] PspActiveProcessLock resolution failed\n");
+        DbgPrintEx(0, 0, "[Auxiliary] PspActiveProcessLock resolution failed (candidates=%lu c1=%p c2=%p)\n",
+                   g_LockCandidateCount, (PVOID)g_LockCandidate1, (PVOID)g_LockCandidate2);
         return NULL;
     }
     return candidate;
@@ -316,10 +372,30 @@ static BOOLEAN AuxInitActiveProcessLock(VOID)
         return FALSE;
     }
     g_PspActiveProcessLock = AuxFindPspActiveProcessLock();
-    if (!g_PspActiveProcessLock)
-        return FALSE;
-    DbgPrintEx(0, 0, "[Auxiliary] Resolved PspActiveProcessLock=%p\n", g_PspActiveProcessLock);
-    return TRUE;
+    RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook");
+    if (g_PspActiveProcessLock)
+    {
+        ULONGLONG lockAddress = (ULONGLONG)g_PspActiveProcessLock;
+        ULONGLONG lockValue = *(volatile ULONGLONG*)g_PspActiveProcessLock;
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockAddress", REG_QWORD, &lockAddress, sizeof(lockAddress));
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockValue", REG_QWORD, &lockValue, sizeof(lockValue));
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockCandidate1", REG_QWORD, &g_LockCandidate1, sizeof(g_LockCandidate1));
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockCandidate2", REG_QWORD, &g_LockCandidate2, sizeof(g_LockCandidate2));
+        DbgPrintEx(0, 0, "[Auxiliary] Resolved PspActiveProcessLock=%p value=0x%llX candidates=%lu c1=%p c2=%p\n",
+                   g_PspActiveProcessLock, lockValue, g_LockCandidateCount,
+                   (PVOID)g_LockCandidate1, (PVOID)g_LockCandidate2);
+        return TRUE;
+    }
+    DbgPrintEx(0, 0, "[Auxiliary] PspActiveProcessLock resolution failed\n");
+    return FALSE;
 }
 
 static BOOLEAN AuxLockActiveProcessList(VOID)
@@ -1057,6 +1133,32 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             *(PULONG)Irp->AssociatedIrp.SystemBuffer =
                 (ULONG)(g_UnloadStage * 100 + (LONG)KHook::GetStopStage());
             info = sizeof(ULONG);
+        }
+        else
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
+
+    case IOCTL_AUX_GET_DKOM_DIAG:
+    {
+        if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(AUX_DKOM_DIAG))
+        {
+            AUX_DKOM_DIAG diag = {};
+            diag.LockAddress = (ULONGLONG)g_PspActiveProcessLock;
+            diag.LockValue = g_PspActiveProcessLock ?
+                *(volatile ULONGLONG*)g_PspActiveProcessLock : 0;
+            diag.Candidate1 = g_LockCandidate1;
+            diag.Candidate2 = g_LockCandidate2;
+            diag.CandidateCount = g_LockCandidateCount;
+            diag.LockReady = (g_PspActiveProcessLock && g_AcquirePushLockExclusive &&
+                              g_ReleasePushLockExclusive) ? 1 : 0;
+            if (g_OffsetActiveProcessLinks < 0)
+                g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
+            diag.LinksOffset = g_OffsetActiveProcessLinks;
+            *(PAUX_DKOM_DIAG)Irp->AssociatedIrp.SystemBuffer = diag;
+            info = sizeof(diag);
         }
         else
         {
