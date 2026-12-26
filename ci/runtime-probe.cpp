@@ -314,7 +314,7 @@ static LONG TryDirectAuxiliaryUnload(void) {
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
         TOKEN_PRIVILEGES tp = {};
         tp.PrivilegeCount = 1;
-        if (LookupPrivilegeValueW(nullptr, SE_LOAD_DRIVER_NAME, &tp.Privileges[0].Luid)) {
+        if (LookupPrivilegeValueW(nullptr, L"SeLoadDriverPrivilege", &tp.Privileges[0].Luid)) {
             tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
             AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
         }
