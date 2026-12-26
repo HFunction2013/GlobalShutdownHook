@@ -31,6 +31,14 @@ namespace KHook
         typedef __int64 (*FHvlGetQpcBias)();
         FHvlGetQpcBias m_OriginalHvlGetQpcBias = nullptr;
         unsigned long long m_OriginalHalpOriginalPerformanceCounter = 0;
+        static void AuxHookWriteDiag(const wchar_t* Name, unsigned long long Value)
+        {
+                RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook");
+                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                        Name, REG_QWORD, &Value, sizeof(Value));
+        }
+
         bool m_HvlGetQpcBiasPatched = false;
         bool m_HvlpRefTimePatched = false;
         bool m_HalpOriginalCounterPatched = false;
@@ -227,6 +235,9 @@ namespace KHook
                 {
                         // 线程常用休眠
                         KUtils::Sleep(1000);
+                        static volatile LONG s_HookDetectTicks = 0;
+                        LONG hookTick = InterlockedIncrement(&s_HookDetectTicks);
+                        AuxHookWriteDiag(L"AuxHookDetectTicks", (unsigned long long)hookTick);
                         // GetCpuClock还是一个函数指针
                         if (m_BuildNumber <= 18363)
                         {
@@ -243,6 +254,7 @@ namespace KHook
                                 else Initialize(m_InfinityCallback); // GetCpuClock无效后要重新获取
                         }
                         LARGE_INTEGER li = KeQueryPerformanceCounter(NULL);
+                        AuxHookWriteDiag(L"AuxHookDetectQpc", (unsigned long long)li.QuadPart);
                         //DbgPrintEx(0, 0, "[%s] Tick Count %lld \n", __FUNCTION__, li.QuadPart);
                 }
                 PsTerminateSystemThread(STATUS_SUCCESS);
@@ -567,6 +579,10 @@ if (!m_HalpOriginalCounterPatched)
                 */
                 // 保存GetCpuClock原始值,退出时好恢复
                 m_OriginalGetCpuClock = (unsigned long long)(*m_GetCpuClock);
+                AuxHookWriteDiag(L"AuxHookStartOldGetCpuClock", m_OriginalGetCpuClock);
+                AuxHookWriteDiag(L"AuxHookStartGetCpuClockAddr", (unsigned long long)m_GetCpuClock);
+                AuxHookWriteDiag(L"AuxHookStartWmiCtx", (unsigned long long)m_CkclWmiLoggerContext);
+                AuxHookWriteDiag(L"AuxHookStartTeardown", 0);
                 if (m_BuildNumber <= 18363)
                 {
                         // 直接修改函数指针
@@ -588,6 +604,19 @@ if (!m_HalpOriginalCounterPatched)
 
                         // 保存旧HvlGetQpcBias地址,方便后面清理的时候复原环境
                         m_OriginalHvlGetQpcBias = (HvlGetQpcBiasPtr)(*((unsigned long long*)m_HvlGetQpcBias));
+                        AuxHookWriteDiag(L"AuxHookStartHvlQpcBiasSlot", m_HvlGetQpcBias);
+                        AuxHookWriteDiag(L"AuxHookStartHvlQpcBiasPtr", (unsigned long long)m_OriginalHvlGetQpcBias);
+                        unsigned long long hvlPagePtr = 0;
+                        unsigned long long hvlPageBias = 0;
+                        if (m_HvlpReferenceTscPage && MmIsAddressValid((PVOID)m_HvlpReferenceTscPage))
+                        {
+                                hvlPagePtr = *(volatile unsigned long long*)m_HvlpReferenceTscPage;
+                                if (hvlPagePtr && MmIsAddressValid((PVOID)(hvlPagePtr + 0x18)))
+                                        hvlPageBias = *(volatile unsigned long long*)(hvlPagePtr + 0x18);
+                        }
+                        AuxHookWriteDiag(L"AuxHookStartHvlRefPageSlot", m_HvlpReferenceTscPage);
+                        AuxHookWriteDiag(L"AuxHookStartHvlRefPagePtr", hvlPagePtr);
+                        AuxHookWriteDiag(L"AuxHookStartHvlRefPageBias", hvlPageBias);
 
                         //物理机HvlpGetReferenceTimeUsingTscPage为空，在虚拟机上指向HvlGetReferenceTimeUsingTscPage函数，
                         //故在值为空时进行修改，但改为HvlGetReferenceTimeUsingTscPage后蓝屏，尝试改为NtYieldExecution但未导出，改ZwYieldExecution后导致重入错误，
@@ -596,6 +625,8 @@ if (!m_HalpOriginalCounterPatched)
                         {
                                 //不能使用原来的HvlGetReferenceTimeUsingTscPage，在 HvlpGetReferenceTimeUsingTscPage 值为空时，函数里的有数据结构未初始化
                                 m_OriginalHvlpGetReferenceTimeUsingTscPage = *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage);
+                                AuxHookWriteDiag(L"AuxHookStartHvlRefFnSlot", m_HvlpGetReferenceTimeUsingTscPage);
+                                AuxHookWriteDiag(L"AuxHookStartHvlRefFnPtr", m_OriginalHvlpGetReferenceTimeUsingTscPage);
                                 if (m_OriginalHvlpGetReferenceTimeUsingTscPage == 0) //只在HvlpGetReferenceTimeUsingTscPage值为空时才设置，其它保持原始不变
                                 {
                                         *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = (ULONGLONG)FakeGetReferenceTimeUsingTscPage;
@@ -608,6 +639,8 @@ if (!m_HalpOriginalCounterPatched)
 
                         //这个是性能计数器的类型 在虚拟机上为 7或者8 物理机上为 5 参见 HalpTimerSelectRoles 中的 HalpTimerFindIdealPerformanceCounterSource
                         m_OriginalHalpPerformanceCounterType = *m_HalpPerformanceCounterType;
+                        AuxHookWriteDiag(L"AuxHookStartHalpType", m_OriginalHalpPerformanceCounterType);
+                        AuxHookWriteDiag(L"AuxHookStartVmHalpType", m_VmHalpPerformanceCounterType);
                         DbgPrintEx(0, 0, "[%s] Original HalpPerformanceCounterType Value : %d\n", __FUNCTION__, m_OriginalHalpPerformanceCounterType);
                         if (*m_HalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE) //只在物理机的情况下进行修改
                         {
@@ -633,6 +666,11 @@ if (!m_HalpOriginalCounterPatched)
 
                 }
 
+                AuxHookWriteDiag(L"AuxHookStartHvlRefPatched", m_HvlpRefTimePatched ? 1 : 0);
+                AuxHookWriteDiag(L"AuxHookStartHalpCounterPatched", m_HalpCounterTypePatched ? 1 : 0);
+                AuxHookWriteDiag(L"AuxHookStartDone", 1);
+                LARGE_INTEGER startQpc = KeQueryPerformanceCounter(NULL);
+                AuxHookWriteDiag(L"AuxHookStartQpc", (unsigned long long)startQpc.QuadPart);
                 static bool s_IsThreadCreated = false;
                 if (!s_IsThreadCreated)
                 {

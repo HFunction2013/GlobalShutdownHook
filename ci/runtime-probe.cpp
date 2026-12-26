@@ -2,6 +2,7 @@
 // Never issues a shutdown or power action.
 #include <windows.h>
 #include <tlhelp32.h>
+#include <winsvc.h>
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
@@ -275,6 +276,16 @@ static bool QueryDkomDiag() {
                 diag.SharedReleaseAddress, diag.ServiceScanLeaCount,
                 diag.ServiceScanLea1, diag.ServiceScanLea1Flags,
                 diag.ServiceScanLea2, diag.ServiceScanLea2Flags);
+    LogIssue(15, "DKOM serviceExtra secRva=%lX secChars=%lX raw0=%X raw1=%X raw2=%X raw3=%X cand3=%llX call1=%llX call2=%llX",
+                diag.ServiceSectionRva, diag.ServiceSectionChars, diag.ServiceRaw0, diag.ServiceRaw1,
+                diag.ServiceRaw2, diag.ServiceRaw3, diag.ServiceCand3, diag.ServiceFnCall1, diag.ServiceFnCall2);
+    {
+        char bbuf[512];
+        int pos = std::snprintf(bbuf, sizeof(bbuf), "DKOM ServiceFn bytes:");
+        for (int i = 0; i < 8 && pos < (int)sizeof(bbuf) - 24; ++i)
+            pos += std::snprintf(bbuf + pos, sizeof(bbuf) - pos, " %016llX", diag.ServiceFnBytes[i]);
+        LogIssue(15, "%s", bbuf);
+    }
     LogIssue(15, "DKOM NtGetNextProcess=%llX leaCount=%lu callCount=%lu",
                 diag.NtNextProcessAddress, diag.NtNextLeaCount, diag.NtNextCallCount);
     for (ULONG i = 0; i < diag.NtNextLeaCount && i < 8; ++i)
@@ -298,10 +309,93 @@ static bool QueryDkomDiag() {
     return ok != FALSE;
 }
 
+static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
+    const unsigned long long cyclesPerSecond = 2500000000ULL;
+    FILE* logFile = nullptr;
+    if (logPath && *logPath) fopen_s(&logFile, logPath, "a");
+    auto emit = [&](const std::string& line) {
+        std::printf("%s\n", line.c_str());
+        std::fflush(stdout);
+        if (logFile) { std::fprintf(logFile, "%s\n", line.c_str()); std::fflush(logFile); }
+    };
+    emit("Unload cycle: start");
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        char b[128]; std::snprintf(b, sizeof(b), "OpenSCManager failed err=%lu", GetLastError());
+        emit(b); if (logFile) std::fclose(logFile); return 2;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, L"GshCiAuxiliary", SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        char b[128]; std::snprintf(b, sizeof(b), "OpenService failed err=%lu", GetLastError());
+        emit(b); CloseServiceHandle(scm); if (logFile) std::fclose(logFile); return 2;
+    }
+    SERVICE_STATUS_PROCESS status = {};
+    DWORD needed = 0;
+    QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&status, sizeof(status), &needed);
+    {
+        char b[192]; std::snprintf(b, sizeof(b), "Unload cycle: initial state=%lu checkpoint=%lu before ControlService",
+            status.dwCurrentState, status.dwCheckPoint);
+        emit(b);
+    }
+    SERVICE_STATUS stopStatus = {};
+    BOOL controlOk = ControlService(svc, SERVICE_CONTROL_STOP, &stopStatus);
+    DWORD controlErr = controlOk ? 0 : GetLastError();
+    {
+        char b[192]; std::snprintf(b, sizeof(b), "Unload cycle: ControlService stop ok=%d err=%lu",
+            controlOk ? 1 : 0, controlErr);
+        emit(b);
+    }
+    unsigned long long start = __rdtsc();
+    unsigned long long lastEmit = 0;
+    DWORD lastState = 0xFFFFFFFF, lastUnload = 0xFFFFFFFF, lastKstop = 0xFFFFFFFF;
+    for (;;) {
+        unsigned long long now = __rdtsc();
+        SERVICE_STATUS_PROCESS ss = {};
+        DWORD sn = 0;
+        BOOL q = QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ss, sizeof(ss), &sn);
+        DWORD qerr = q ? 0 : GetLastError();
+        DWORD state = q ? ss.dwCurrentState : 0xFFFFFFFF;
+        DWORD unload = 0xFFFFFFFF, kstop = 0xFFFFFFFF;
+        ReadRegDword(L"AuxiliaryDriverUnloadStage", &unload);
+        ReadRegDword(L"AuxiliaryKHookStopStage", &kstop);
+        bool changed = state != lastState || unload != lastUnload || kstop != lastKstop;
+        if (changed || (now - lastEmit) > cyclesPerSecond) {
+            char head[240];
+            double elapsed = double(now - start) / double(cyclesPerSecond);
+            std::snprintf(head, sizeof(head),
+                "Unload cycle t=%.1fs state=%lu qerr=%lu unload=%lu kstop=%lu",
+                elapsed, state, qerr, unload, kstop);
+            emit(head);
+            lastEmit = now; lastState = state; lastUnload = unload; lastKstop = kstop;
+        }
+        if (state == SERVICE_STOPPED && unload == 3) {
+            emit("Unload cycle: PASS service stopped and unload stage 3 reached");
+            CloseServiceHandle(svc); CloseServiceHandle(scm);
+            if (logFile) std::fclose(logFile);
+            return 0;
+        }
+        if (now - start > (unsigned long long)timeoutSeconds * cyclesPerSecond) {
+            char b[192]; std::snprintf(b, sizeof(b),
+                "Unload cycle: TIMEOUT state=%lu unload=%lu kstop=%lu", state, unload, kstop);
+            emit(b);
+            CloseServiceHandle(svc); CloseServiceHandle(scm);
+            if (logFile) std::fclose(logFile);
+            return 124;
+        }
+        for (volatile int spin = 0; spin < 20000; ++spin) {}
+        SwitchToThread();
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const DWORD pid = GetCurrentProcessId();
     const char* test = argc > 1 ? argv[1] : "all";
+    if (std::strcmp(test, "unload-cycle") == 0) {
+        int timeout = argc > 2 ? std::atoi(argv[2]) : 30;
+        const char* logPath = argc > 3 ? argv[3] : nullptr;
+        return RunUnloadCycle(timeout, logPath);
+    }
     if (std::strcmp(test, "spin-wait") == 0) {
         int seconds = argc > 2 ? std::atoi(argv[2]) : 5;
         unsigned long long cycles = (unsigned long long)seconds * 2500000000ULL;

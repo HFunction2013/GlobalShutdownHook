@@ -86,6 +86,16 @@ typedef struct _AUX_DKOM_DIAG {
     ULONGLONG ServiceScanLea2;
     ULONG ServiceScanLea1Flags;
     ULONG ServiceScanLea2Flags;
+    ULONGLONG ServiceFnBytes[8];
+    ULONGLONG ServiceFnCall1;
+    ULONGLONG ServiceFnCall2;
+    ULONGLONG ServiceCand3;
+    ULONG ServiceSectionRva;
+    ULONG ServiceSectionChars;
+    ULONG ServiceRaw0;
+    ULONG ServiceRaw1;
+    ULONG ServiceRaw2;
+    ULONG ServiceRaw3;
 } AUX_DKOM_DIAG, *PAUX_DKOM_DIAG;
 #ifdef __cplusplus
 }

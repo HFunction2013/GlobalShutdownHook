@@ -240,6 +240,16 @@ static ULONG_PTR g_NtNextCalls[8] = {};
 static ULONGLONG g_NtNextBytes[16] = {};
 static AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX g_AcquirePushLockShared = NULL;
 static AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX g_ReleasePushLockShared = NULL;
+static ULONGLONG g_ServiceFnBytes[8] = {};
+static ULONG_PTR g_ServiceFnCall1 = 0;
+static ULONG_PTR g_ServiceFnCall2 = 0;
+static ULONG_PTR g_ServiceCand3 = 0;
+static ULONG g_ServiceSectionRva = 0;
+static ULONG g_ServiceSectionChars = 0;
+static ULONG g_ServiceRaw0 = 0;
+static ULONG g_ServiceRaw1 = 0;
+static ULONG g_ServiceRaw2 = 0;
+static ULONG g_ServiceRaw3 = 0;
 static ULONG_PTR g_ServiceTable = 0;
 static ULONG g_ServiceEntryRaw = 0;
 static ULONG_PTR g_ServiceCand1 = 0;
@@ -355,47 +365,69 @@ static PVOID AuxScanLockInFunction(PUCHAR fn, ULONG_PTR ntBase, ULONG ntSize, UL
     PVOID lastLea = NULL;
     PVOID firstCandidate = NULL;
     ULONG count = 0;
-    for (ULONG offset = 0; offset < 512;)
+    ULONG_PTR firstCall = 0;
+    ULONG_PTR secondCall = 0;
+    PUCHAR scan = fn;
+    ULONG scanLen = 1024;
+    for (ULONG pass = 0; pass < 2; pass++)
     {
-        hde64s ins;
-        if (!hde64_disasm(fn + offset, &ins) || ins.len == 0)
+        for (ULONG offset = 0; offset < scanLen;)
+        {
+            hde64s ins;
+            if (!hde64_disasm(scan + offset, &ins) || ins.len == 0)
+                break;
+            if (ins.opcode == 0x8D && ins.modrm_mod == 0 && ins.modrm_rm == 5 && (ins.flags & F_DISP32))
+            {
+                PVOID target = (PVOID)(scan + offset + ins.len + (LONG)ins.disp.disp32);
+                ULONG_PTR address = (ULONG_PTR)target;
+                if (AuxIsWritableImageAddress(ntBase, ntSize, address) && (address & 7) == 0)
+                {
+                    ULONG flags = 0;
+                    if (address >= ntBase && address < ntBase + ntSize) flags |= 1;
+                    if (AuxIsWritableImageAddress(ntBase, ntSize, address)) flags |= 2;
+                    if ((address & 7) == 0) flags |= 4;
+                    if (count == 0) { g_ServiceScanLea1 = address; g_ServiceScanLea1Flags = flags; }
+                    else if (count == 1) { g_ServiceScanLea2 = address; g_ServiceScanLea2Flags = flags; }
+                    count++;
+                    lastLea = target;
+                    if (!firstCandidate && !AuxLooksLikeListHead(target))
+                        firstCandidate = target;
+                }
+            }
+            else if ((ins.opcode == 0xE8 || ins.opcode == 0xE9) && (ins.flags & F_RELATIVE))
+            {
+                ULONG_PTR target = (ULONG_PTR)(scan + offset + ins.len + (LONG)ins.imm.imm32);
+                if (AuxIsExecutableImageAddress(ntBase, ntSize, target))
+                {
+                    if (!firstCall) firstCall = target;
+                    else if (!secondCall && target != firstCall) secondCall = target;
+                    if (pass == 0 && ins.opcode == 0xE8 && lastLea &&
+                        (target == (ULONG_PTR)g_AcquirePushLockExclusive ||
+                         target == (ULONG_PTR)g_AcquirePushLockShared ||
+                         target == (ULONG_PTR)g_ReleasePushLockExclusive ||
+                         target == (ULONG_PTR)g_ReleasePushLockShared))
+                    {
+                        g_ServiceFnCall1 = firstCall;
+                        g_ServiceFnCall2 = secondCall;
+                        *outLeaCount = count;
+                        return lastLea;
+                    }
+                }
+            }
+            offset += ins.len;
+        }
+        if (firstCandidate || !firstCall || firstCall == (ULONG_PTR)fn)
             break;
-        if (ins.opcode == 0x8D && ins.modrm_mod == 0 && ins.modrm_rm == 5 && (ins.flags & F_DISP32))
-        {
-            PVOID target = (PVOID)(fn + offset + ins.len + (LONG)ins.disp.disp32);
-            ULONG_PTR address = (ULONG_PTR)target;
-            if (AuxIsWritableImageAddress(ntBase, ntSize, address) && (address & 7) == 0)
-            {
-                ULONG flags = 0;
-                if (address >= ntBase && address < ntBase + ntSize) flags |= 1;
-                if (AuxIsWritableImageAddress(ntBase, ntSize, address)) flags |= 2;
-                if ((address & 7) == 0) flags |= 4;
-                if (count == 0) { g_ServiceScanLea1 = address; g_ServiceScanLea1Flags = flags; }
-                else if (count == 1) { g_ServiceScanLea2 = address; g_ServiceScanLea2Flags = flags; }
-                count++;
-                lastLea = target;
-                if (!firstCandidate && !AuxLooksLikeListHead(target))
-                    firstCandidate = target;
-            }
-        }
-        else if (ins.opcode == 0xE8 && (ins.flags & F_RELATIVE) && lastLea)
-        {
-            ULONG_PTR target = (ULONG_PTR)(fn + offset + ins.len + (LONG)ins.imm.imm32);
-            if (target == (ULONG_PTR)g_AcquirePushLockExclusive ||
-                target == (ULONG_PTR)g_AcquirePushLockShared ||
-                target == (ULONG_PTR)g_ReleasePushLockExclusive ||
-                target == (ULONG_PTR)g_ReleasePushLockShared)
-            {
-                *outLeaCount = count;
-                return lastLea;
-            }
-        }
-        offset += ins.len;
+        /* Follow the first direct branch/call target (syscall service entries
+         * may be jump/call stubs on recent Server builds). */
+        scan = (PUCHAR)firstCall;
+        scanLen = 512;
     }
+    g_ServiceFnCall1 = firstCall;
+    g_ServiceFnCall2 = secondCall;
     *outLeaCount = count;
     return firstCandidate;
 }
-
 /* Locate KiServiceTable without relying on KeServiceDescriptorTable export:
  * scan read-only image sections for a table whose consecutive 32-bit entries
  * resolve to executable kernel addresses under the Win10+ relative-offset
@@ -451,7 +483,14 @@ static PVOID AuxFindServiceTableFunction(ULONG_PTR ntBase, ULONG ntSize, ULONG I
                 g_ServiceEntryRaw = raw;
                 g_ServiceCand1 = c1;
                 g_ServiceCand2 = c2;
+                g_ServiceCand3 = c3;
                 g_ServiceCandFlags = 0x10 + formula;
+                g_ServiceSectionRva = sections[si].VirtualAddress;
+                g_ServiceSectionChars = sections[si].Characteristics;
+                g_ServiceRaw0 = table[0];
+                g_ServiceRaw1 = table[1];
+                g_ServiceRaw2 = table[2];
+                g_ServiceRaw3 = table[3];
                 return (PVOID)(formula == 1 ? c1 : (formula == 2 ? c2 : c3));
             }
         }
@@ -489,6 +528,8 @@ static PVOID AuxResolveLockViaServiceTable(ULONG_PTR ntBase, ULONG ntSize, PVOID
                    g_ServiceEntryRaw, (PVOID)g_ServiceCand1, (PVOID)g_ServiceCand2);
         return NULL;
     }
+    for (ULONG i = 0; i < 8; i++)
+        g_ServiceFnBytes[i] = *(volatile ULONGLONG*)((PUCHAR)fn + i * 8);
     RtlInitUnicodeString(&name, L"ExAcquirePushLockSharedEx");
     g_AcquirePushLockShared = (AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&name);
     RtlInitUnicodeString(&name, L"ExReleasePushLockSharedEx");
@@ -1474,6 +1515,17 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             diag.ServiceScanLea2 = g_ServiceScanLea2;
             diag.ServiceScanLea1Flags = g_ServiceScanLea1Flags;
             diag.ServiceScanLea2Flags = g_ServiceScanLea2Flags;
+            for (ULONG i = 0; i < 8; i++)
+                diag.ServiceFnBytes[i] = g_ServiceFnBytes[i];
+            diag.ServiceFnCall1 = g_ServiceFnCall1;
+            diag.ServiceFnCall2 = g_ServiceFnCall2;
+            diag.ServiceCand3 = g_ServiceCand3;
+            diag.ServiceSectionRva = g_ServiceSectionRva;
+            diag.ServiceSectionChars = g_ServiceSectionChars;
+            diag.ServiceRaw0 = g_ServiceRaw0;
+            diag.ServiceRaw1 = g_ServiceRaw1;
+            diag.ServiceRaw2 = g_ServiceRaw2;
+            diag.ServiceRaw3 = g_ServiceRaw3;
             *(PAUX_DKOM_DIAG)Irp->AssociatedIrp.SystemBuffer = diag;
             info = sizeof(diag);
         }

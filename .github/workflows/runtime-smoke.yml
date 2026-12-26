@@ -78,6 +78,15 @@ jobs:
         shell: pwsh
         run: ./ci/runtime-smoke.ps1 -OnlyDriver Auxiliary -LoadOnly -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-load"
 
+      - name: Capture Auxiliary startup diagnostics
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-load"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/aux-registry.txt"
+          Start-Sleep -Seconds 2
+          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/aux-registry-2s.txt"
+
       - name: Upload Auxiliary load evidence
         if: always()
         uses: actions/upload-artifact@v6
@@ -115,16 +124,11 @@ jobs:
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
-          'Unload validation: starting sc stop' | Tee-Object -FilePath "$out/markers.txt" -Append
-          # Start the native RDTSC-based registry watcher BEFORE sc stop so it
-          # is already running if the unload path breaks timers or process creation.
-          $watch = Start-Process "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" -ArgumentList @('watch-unload-reg','30',"$out\unload-watchdog.txt") -PassThru -NoNewWindow
-          $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
-          # Diagnostic phase: let sc stop run in background, give the watcher
-          # a bounded RDTSC window, then finish the step so artifacts upload
-          # even if the unload path froze timers or blocked the runner process.
-          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" spin-wait 8
-          'Unload validation: diagnostic spin-wait finished' | Tee-Object -FilePath "$out/markers.txt" -Append
+          'Unload validation: starting unload-cycle' | Tee-Object -FilePath "$out/markers.txt" -Append
+          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-cycle 30 "$out\unload-watchdog.txt"
+          $code = $LASTEXITCODE
+          "Unload validation: unload-cycle exit=$code" | Tee-Object -FilePath "$out/markers.txt" -Append
+          if ($code -ne 0) { throw "Auxiliary unload validation failed with exit $code" }
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()
