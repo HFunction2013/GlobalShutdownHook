@@ -671,6 +671,8 @@ if (!m_HalpOriginalCounterPatched)
                 AuxHookWriteDiag(L"AuxHookStartDone", 1);
                 LARGE_INTEGER startQpc = KeQueryPerformanceCounter(NULL);
                 AuxHookWriteDiag(L"AuxHookStartQpc", (unsigned long long)startQpc.QuadPart);
+        if (m_BuildNumber <= 18363)
+        {
                 if (!m_DetectThreadEventInit) { KeInitializeEvent(&m_DetectThreadEvent, NotificationEvent, FALSE); m_DetectThreadEventInit = true; }
                 static bool s_IsThreadCreated = false;
                 if (!s_IsThreadCreated)
@@ -694,6 +696,7 @@ if (!m_HalpOriginalCounterPatched)
 
                 }
 
+        }
                 return true;
         }
 
@@ -719,12 +722,8 @@ if (!m_HalpOriginalCounterPatched)
                 DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
                 /* m_Stopping disables callbacks; disable syscall ETW logging before
                  * restoring clock hooks so no timestamp path races with restoration. */
-                bool bResult = NT_SUCCESS(EventTraceControl(EtwpUpdateTrace));
-                if (!bResult)
-                {
-                        bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
+                bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
                                   NT_SUCCESS(EventTraceControl(EtwpStartTrace));
-                }
                 if (m_DetectThreadObject)
                 {
                         RecordStopStage(5);
