@@ -227,6 +227,10 @@ static ULONG_PTR g_RawLea2 = 0;
 static ULONG g_RawLea1Flags = 0;
 static ULONG g_RawLea2Flags = 0;
 static ULONGLONG g_FunctionBytes[8] = {};
+static ULONG_PTR g_PsNextProcessAddress = 0;
+static ULONG_PTR g_PsNextProcessExAddress = 0;
+static ULONG_PTR g_PsNextProcessThreadAddress = 0;
+static ULONG g_ResolveStage = 0;
 
 static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
 {
@@ -316,10 +320,21 @@ static PVOID AuxFindPspActiveProcessLock(void)
     g_NtBase = ntBase;
     g_NtSize = ntSize;
 
-    UNICODE_STRING routineName = RTL_CONSTANT_STRING(L"PsGetNextProcess");
+    g_ResolveStage = 1;
+    UNICODE_STRING routineName;
+    RtlInitUnicodeString(&routineName, L"PsGetNextProcess");
     PUCHAR fn = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
+    g_PsNextProcessAddress = (ULONG_PTR)fn;
     if (!fn)
+    {
+        g_ResolveStage = 2;
+        RtlInitUnicodeString(&routineName, L"PsGetNextProcessEx");
+        g_PsNextProcessExAddress = (ULONG_PTR)MmGetSystemRoutineAddress(&routineName);
+        RtlInitUnicodeString(&routineName, L"PsGetNextProcessThread");
+        g_PsNextProcessThreadAddress = (ULONG_PTR)MmGetSystemRoutineAddress(&routineName);
         return NULL;
+    }
+    g_ResolveStage = 3;
     for (ULONG i = 0; i < 8; i++)
         g_FunctionBytes[i] = *(volatile ULONGLONG*)(fn + i * 8);
 
@@ -1185,6 +1200,12 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             diag.NtSize = g_NtSize;
             for (ULONG i = 0; i < 8; i++)
                 diag.FunctionBytes[i] = g_FunctionBytes[i];
+            diag.PsNextProcessAddress = g_PsNextProcessAddress;
+            diag.PsNextProcessExAddress = g_PsNextProcessExAddress;
+            diag.PsNextProcessThreadAddress = g_PsNextProcessThreadAddress;
+            diag.AcquireAddress = (ULONG_PTR)g_AcquirePushLockExclusive;
+            diag.ReleaseAddress = (ULONG_PTR)g_ReleasePushLockExclusive;
+            diag.ResolveStage = g_ResolveStage;
             *(PAUX_DKOM_DIAG)Irp->AssociatedIrp.SystemBuffer = diag;
             info = sizeof(diag);
         }

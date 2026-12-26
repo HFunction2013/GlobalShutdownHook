@@ -61,6 +61,12 @@ typedef struct _AUX_DKOM_DIAG {
     ULONGLONG NtBase;
     ULONGLONG NtSize;
     ULONGLONG FunctionBytes[8];
+    ULONGLONG PsNextProcessAddress;
+    ULONGLONG PsNextProcessExAddress;
+    ULONGLONG PsNextProcessThreadAddress;
+    ULONGLONG AcquireAddress;
+    ULONGLONG ReleaseAddress;
+    ULONG ResolveStage;
 } AUX_DKOM_DIAG, *PAUX_DKOM_DIAG;
 #ifdef __cplusplus
 }

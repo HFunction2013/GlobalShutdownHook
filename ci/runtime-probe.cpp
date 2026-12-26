@@ -219,6 +219,9 @@ static bool QueryDkomDiag() {
     LogIssue(15, "DKOM resolver rawLea=%lu raw1=%llX flags=%lX raw2=%llX flags=%lX ntBase=%llX ntSize=%llX",
                 diag.RawLeaCount, diag.RawLea1, diag.RawLea1Flags,
                 diag.RawLea2, diag.RawLea2Flags, diag.NtBase, diag.NtSize);
+    LogIssue(15, "DKOM api stage=%lu PsGetNextProcess=%llX Ex=%llX Thread=%llX acq=%llX rel=%llX",
+                diag.ResolveStage, diag.PsNextProcessAddress, diag.PsNextProcessExAddress,
+                diag.PsNextProcessThreadAddress, diag.AcquireAddress, diag.ReleaseAddress);
     {
         char bbuf[512];
         int pos = std::snprintf(bbuf, sizeof(bbuf), "DKOM PsGetNextProcess bytes:");
