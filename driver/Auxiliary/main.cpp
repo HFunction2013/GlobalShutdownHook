@@ -231,6 +231,13 @@ static ULONG_PTR g_PsNextProcessAddress = 0;
 static ULONG_PTR g_PsNextProcessExAddress = 0;
 static ULONG_PTR g_PsNextProcessThreadAddress = 0;
 static ULONG g_ResolveStage = 0;
+static ULONG_PTR g_NtNextProcessAddress = 0;
+static ULONG g_NtNextLeaCount = 0;
+static ULONG_PTR g_NtNextLea[8] = {};
+static ULONG g_NtNextLeaFlags[8] = {};
+static ULONG g_NtNextCallCount = 0;
+static ULONG_PTR g_NtNextCalls[8] = {};
+static ULONGLONG g_NtNextBytes[16] = {};
 
 static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
 {
@@ -332,6 +339,49 @@ static PVOID AuxFindPspActiveProcessLock(void)
         g_PsNextProcessExAddress = (ULONG_PTR)MmGetSystemRoutineAddress(&routineName);
         RtlInitUnicodeString(&routineName, L"PsGetNextProcessThread");
         g_PsNextProcessThreadAddress = (ULONG_PTR)MmGetSystemRoutineAddress(&routineName);
+        /* Server 2022 does not export PsGetNextProcess; inspect the exported
+         * NtGetNextProcess/ZwGetNextProcess wrapper for lock references/calls. */
+        RtlInitUnicodeString(&routineName, L"NtGetNextProcess");
+        PUCHAR ntNext = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
+        if (!ntNext)
+        {
+            RtlInitUnicodeString(&routineName, L"ZwGetNextProcess");
+            ntNext = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
+        }
+        g_NtNextProcessAddress = (ULONG_PTR)ntNext;
+        if (ntNext)
+        {
+            for (ULONG i = 0; i < 16; i++)
+                g_NtNextBytes[i] = *(volatile ULONGLONG*)(ntNext + i * 8);
+            for (ULONG offset = 0; offset < 256;)
+            {
+                hde64s ins;
+                if (!hde64_disasm(ntNext + offset, &ins) || ins.len == 0)
+                    break;
+                if (ins.opcode == 0x8D && ins.modrm_mod == 0 && ins.modrm_rm == 5 &&
+                    (ins.flags & F_DISP32))
+                {
+                    ULONG_PTR target = (ULONG_PTR)(ntNext + offset + ins.len + (LONG)ins.disp.disp32);
+                    if (g_NtNextLeaCount < 8)
+                    {
+                        ULONG flags = 0;
+                        if (target >= ntBase && target < ntBase + ntSize) flags |= 1;
+                        if (AuxIsWritableImageAddress(ntBase, ntSize, target)) flags |= 2;
+                        if ((target & 7) == 0) flags |= 4;
+                        g_NtNextLea[g_NtNextLeaCount] = target;
+                        g_NtNextLeaFlags[g_NtNextLeaCount] = flags;
+                        g_NtNextLeaCount++;
+                    }
+                }
+                else if (ins.opcode == 0xE8 && (ins.flags & F_RELATIVE))
+                {
+                    ULONG_PTR target = (ULONG_PTR)(ntNext + offset + ins.len + (LONG)ins.imm.imm32);
+                    if (g_NtNextCallCount < 8)
+                        g_NtNextCalls[g_NtNextCallCount++] = target;
+                }
+                offset += ins.len;
+            }
+        }
         return NULL;
     }
     g_ResolveStage = 3;
@@ -1206,6 +1256,17 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             diag.AcquireAddress = (ULONG_PTR)g_AcquirePushLockExclusive;
             diag.ReleaseAddress = (ULONG_PTR)g_ReleasePushLockExclusive;
             diag.ResolveStage = g_ResolveStage;
+            diag.NtNextProcessAddress = g_NtNextProcessAddress;
+            diag.NtNextLeaCount = g_NtNextLeaCount;
+            diag.NtNextCallCount = g_NtNextCallCount;
+            for (ULONG i = 0; i < 8; i++)
+            {
+                diag.NtNextLea[i] = g_NtNextLea[i];
+                diag.NtNextLeaFlags[i] = g_NtNextLeaFlags[i];
+                diag.NtNextCalls[i] = g_NtNextCalls[i];
+            }
+            for (ULONG i = 0; i < 16; i++)
+                diag.NtNextBytes[i] = g_NtNextBytes[i];
             *(PAUX_DKOM_DIAG)Irp->AssociatedIrp.SystemBuffer = diag;
             info = sizeof(diag);
         }

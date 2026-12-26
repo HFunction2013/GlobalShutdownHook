@@ -222,6 +222,19 @@ static bool QueryDkomDiag() {
     LogIssue(15, "DKOM api stage=%lu PsGetNextProcess=%llX Ex=%llX Thread=%llX acq=%llX rel=%llX",
                 diag.ResolveStage, diag.PsNextProcessAddress, diag.PsNextProcessExAddress,
                 diag.PsNextProcessThreadAddress, diag.AcquireAddress, diag.ReleaseAddress);
+    LogIssue(15, "DKOM NtGetNextProcess=%llX leaCount=%lu callCount=%lu",
+                diag.NtNextProcessAddress, diag.NtNextLeaCount, diag.NtNextCallCount);
+    for (ULONG i = 0; i < diag.NtNextLeaCount && i < 8; ++i)
+        LogIssue(15, "DKOM NtNext LEA[%lu]=%llX flags=%lX", i, diag.NtNextLea[i], diag.NtNextLeaFlags[i]);
+    for (ULONG i = 0; i < diag.NtNextCallCount && i < 8; ++i)
+        LogIssue(15, "DKOM NtNext CALL[%lu]=%llX", i, diag.NtNextCalls[i]);
+    {
+        char bbuf[512];
+        int pos = std::snprintf(bbuf, sizeof(bbuf), "DKOM NtNext bytes:");
+        for (int i = 0; i < 16 && pos < (int)sizeof(bbuf) - 24; ++i)
+            pos += std::snprintf(bbuf + pos, sizeof(bbuf) - pos, " %016llX", diag.NtNextBytes[i]);
+        LogIssue(15, "%s", bbuf);
+    }
     {
         char bbuf[512];
         int pos = std::snprintf(bbuf, sizeof(bbuf), "DKOM PsGetNextProcess bytes:");
