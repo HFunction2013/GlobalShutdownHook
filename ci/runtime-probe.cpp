@@ -353,7 +353,7 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
         if (childExited) GetExitCodeProcess(pi.hProcess, &childCode);
         int childState = childExited ? (int)childCode : 0;
         bool changed = state != lastState || unload != lastUnload || kstop != lastKstop || childState != lastChild;
-        if (changed || (now - lastEmit) > cyclesPerSecond) {
+        if (changed || (now - lastEmit) > cyclesPerSecond * 2) {
             char head[280];
             double elapsed = double(now - start) / double(cyclesPerSecond);
             std::snprintf(head, sizeof(head),

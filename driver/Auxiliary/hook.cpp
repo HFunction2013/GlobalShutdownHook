@@ -836,6 +836,12 @@ if (!m_HalpOriginalCounterPatched)
                                   NT_SUCCESS(EventTraceControl(EtwpStartTrace));
                 }
                 RecordStopStage(4);
+                {
+                        /* Give any CPU that already loaded the old callback pointer a
+                         * short grace window to leave driver code before draining. */
+                        unsigned long long graceStart = __rdtsc();
+                        while ((__rdtsc() - graceStart) < 250000000ULL) { YieldProcessor(); }
+                }
 
                 /* New callbacks are rejected above; drain any that already entered. */
                 RecordStopStage(7);
