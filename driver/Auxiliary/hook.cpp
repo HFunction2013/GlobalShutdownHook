@@ -709,28 +709,14 @@ if (!m_HalpOriginalCounterPatched)
 
                 if (m_BuildNumber > 18363)
                 {
-                        // Restore the reference-time callback first so no CPU can
-                        // enter this driver while the counter source is restored.
-                        if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
-                        {
-                                *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
-                                m_HvlGetQpcBiasPatched = false;
-                                DbgPrintEx(0, 0, "[%s] Restore HvlGetQpcBias is %p \n", __FUNCTION__, m_OriginalHvlGetQpcBias);
-                        }
-                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched)
-                        {
-                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
-                                m_HvlpRefTimePatched = false;
-                                DbgPrintEx(0, 0, "[%s] Restore HvlpGetReferenceTimeUsingTscPage Value is 0x%llX \n", __FUNCTION__, m_OriginalHvlpGetReferenceTimeUsingTscPage);
-                        }
-
                         if (m_OriginalHalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE &&
                             m_HalpPerformanceCounterType && m_HalpCounterTypePatched)
                         {
-                                // Keep QPC monotonic across switching back from the
-                                // hypervisor counter path to the original physical
-                                // counter object. A negative jump is as dangerous as
-                                // a positive one: queued timers effectively never fire.
+                                // Capture the current timeline while the hook is still
+                                // active, then restore the original counter source and
+                                // cancel any QPC discontinuity in either direction.
+                                // A backward jump is just as dangerous as a forward one:
+                                // queued timers effectively never fire.
                                 LARGE_INTEGER beforeRestore = KeQueryPerformanceCounter(NULL);
                                 *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
                                 m_HalpCounterTypePatched = false;
@@ -779,6 +765,22 @@ if (!m_HalpOriginalCounterPatched)
                         {
                                 *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
                                 m_HalpCounterTypePatched = false;
+                        }
+
+                        // Restore callbacks only after the counter type no longer
+                        // routes QPC through the hooked Hvl path, so no CPU can call
+                        // a driver function while the hooks are being removed.
+                        if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
+                        {
+                                *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
+                                m_HvlGetQpcBiasPatched = false;
+                                DbgPrintEx(0, 0, "[%s] Restore HvlGetQpcBias is %p \n", __FUNCTION__, m_OriginalHvlGetQpcBias);
+                        }
+                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched)
+                        {
+                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
+                                m_HvlpRefTimePatched = false;
+                                DbgPrintEx(0, 0, "[%s] Restore HvlpGetReferenceTimeUsingTscPage Value is 0x%llX \n", __FUNCTION__, m_OriginalHvlpGetReferenceTimeUsingTscPage);
                         }
                 }
                 RecordStopStage(4);
