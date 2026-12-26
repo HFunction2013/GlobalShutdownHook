@@ -396,26 +396,93 @@ static PVOID AuxScanLockInFunction(PUCHAR fn, ULONG_PTR ntBase, ULONG ntSize, UL
     return firstCandidate;
 }
 
+/* Locate KiServiceTable without relying on KeServiceDescriptorTable export:
+ * scan read-only image sections for a table whose consecutive 32-bit entries
+ * resolve to executable kernel addresses under the Win10+ relative-offset
+ * encodings. Formula 1: table + (LONG)raw; formula 2: table + (LONG)(raw>>4);
+ * formula 3: table + (LONG)(raw & ~0xF). */
+static PVOID AuxFindServiceTableFunction(ULONG_PTR ntBase, ULONG ntSize, ULONG Index)
+{
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)ntBase;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return NULL;
+    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(ntBase + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return NULL;
+    PIMAGE_SECTION_HEADER sections = IMAGE_FIRST_SECTION(nt);
+    static const ULONG probeIndices[12] = {0, 1, 2, 3, 4, 5, 6, 7, 0x10, 0x20, 0xFC, 0xFD};
+    for (USHORT si = 0; si < nt->FileHeader.NumberOfSections; si++)
+    {
+        if (!(sections[si].Characteristics & IMAGE_SCN_MEM_READ))
+            continue;
+        if (sections[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)
+            continue;
+        ULONG_PTR base = ntBase + sections[si].VirtualAddress;
+        ULONG size = sections[si].Misc.VirtualSize;
+        if (size < 0x1000)
+            continue;
+        for (ULONG off = 0; off + 0x400 < size; off += 4)
+        {
+            PULONG table = (PULONG)(base + off);
+            ULONG raw = table[Index];
+            ULONG_PTR c1 = (ULONG_PTR)table + (LONG)raw;
+            ULONG_PTR c2 = (ULONG_PTR)table + (LONG)(raw >> 4);
+            ULONG_PTR c3 = (ULONG_PTR)table + (LONG)(raw & ~0xFU);
+            ULONG formula = 0;
+            for (ULONG f = 1; f <= 3; f++)
+            {
+                ULONG_PTR c = f == 1 ? c1 : (f == 2 ? c2 : c3);
+                if (!AuxIsExecutableImageAddress(ntBase, ntSize, c))
+                    continue;
+                BOOLEAN allValid = TRUE;
+                for (ULONG k = 0; k < 12; k++)
+                {
+                    ULONG r = table[probeIndices[k]];
+                    ULONG_PTR t = f == 1 ? (ULONG_PTR)table + (LONG)r :
+                                  (f == 2 ? (ULONG_PTR)table + (LONG)(r >> 4) :
+                                            (ULONG_PTR)table + (LONG)(r & ~0xFU));
+                    if (!AuxIsExecutableImageAddress(ntBase, ntSize, t)) { allValid = FALSE; break; }
+                }
+                if (allValid) { formula = f; break; }
+            }
+            if (formula)
+            {
+                g_ServiceTable = (ULONG_PTR)table;
+                g_ServiceEntryRaw = raw;
+                g_ServiceCand1 = c1;
+                g_ServiceCand2 = c2;
+                g_ServiceCandFlags = 0x10 + formula;
+                return (PVOID)(formula == 1 ? c1 : (formula == 2 ? c2 : c3));
+            }
+        }
+    }
+    return NULL;
+}
+
 static PVOID AuxResolveLockViaServiceTable(ULONG_PTR ntBase, ULONG ntSize, PVOID* outShared)
 {
     UNICODE_STRING name;
-    RtlInitUnicodeString(&name, L"KeServiceDescriptorTable");
-    PUCHAR desc = (PUCHAR)MmGetSystemRoutineAddress(&name);
-    if (!desc)
+    PVOID fn = AuxFindServiceTableFunction(ntBase, ntSize, 0xFC);
+    if (!fn)
     {
-        DbgPrintEx(0, 0, "[Auxiliary] KeServiceDescriptorTable unavailable\n");
-        return NULL;
+        /* Fall back to an exported descriptor if a build provides one. */
+        RtlInitUnicodeString(&name, L"KeServiceDescriptorTable");
+        PUCHAR desc = (PUCHAR)MmGetSystemRoutineAddress(&name);
+        if (desc)
+        {
+            ULONG_PTR table = *(PULONG_PTR)desc;
+            if (table)
+            {
+                ULONG raw = ((PULONG)table)[0xFC];
+                g_ServiceTable = table;
+                g_ServiceEntryRaw = raw;
+                g_ServiceCand1 = table + (LONG)raw;
+                g_ServiceCand2 = table + (LONG)(raw >> 4);
+                if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand1)) { fn = (PVOID)g_ServiceCand1; g_ServiceCandFlags = 1; }
+                else if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand2)) { fn = (PVOID)g_ServiceCand2; g_ServiceCandFlags = 2; }
+            }
+        }
     }
-    ULONG_PTR table = *(PULONG_PTR)desc;
-    g_ServiceTable = table;
-    if (!table)
-        return NULL;
-    g_ServiceEntryRaw = ((PULONG)table)[0xFC];
-    g_ServiceCand1 = table + (LONG)g_ServiceEntryRaw;
-    g_ServiceCand2 = table + (LONG)(g_ServiceEntryRaw >> 4);
-    PVOID fn = NULL;
-    if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand1)) { fn = (PVOID)g_ServiceCand1; g_ServiceCandFlags = 1; }
-    else if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand2)) { fn = (PVOID)g_ServiceCand2; g_ServiceCandFlags = 2; }
     if (!fn)
     {
         DbgPrintEx(0, 0, "[Auxiliary] Service table candidate invalid raw=%X c1=%p c2=%p\n",
