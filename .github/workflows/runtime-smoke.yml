@@ -141,11 +141,10 @@ jobs:
           $env:GH_EXE = (Get-Command gh.exe).Source
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
-          'Unload validation: starting unload-cycle' | Tee-Object -FilePath "$out/markers.txt" -Append
+          gh.exe issue comment 13 --repo HFunction2013/GlobalShutdownHook --body "CI: unload-cycle step started" | Out-Null
           & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-cycle 30 "$out\unload-watchdog.txt"
           $code = $LASTEXITCODE
-          "Unload validation: unload-cycle exit=$code" | Tee-Object -FilePath "$out/markers.txt" -Append
+          "Unload validation: unload-cycle exit=$code" | Set-Content -Path "$out/markers.txt"
           if ($code -ne 0) { throw "Auxiliary unload validation failed with exit $code" }
 
       - name: Upload Auxiliary runtime and unload diagnostics
