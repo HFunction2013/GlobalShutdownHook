@@ -109,13 +109,11 @@ jobs:
         run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
 
       - name: Probe Auxiliary terminate filtering
-        if: matrix.scenario == 'unload'
         shell: pwsh
         timeout-minutes: 3
         run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
 
       - name: Validate Auxiliary unload cycle
-        if: matrix.scenario == 'unload'
         shell: pwsh
         timeout-minutes: 2
         run: |
