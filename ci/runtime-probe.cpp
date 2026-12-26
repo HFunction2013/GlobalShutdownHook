@@ -121,7 +121,6 @@ static int WatchUnloadProcess(DWORD scPid, int timeoutSeconds, const char* logPa
         std::printf("%s\n", line.c_str());
         std::fflush(stdout);
         if (logFile) { std::fprintf(logFile, "%s\n", line.c_str()); std::fflush(logFile); }
-        SpawnGhComment(13, line);
     };
 
     unsigned long long start = __rdtsc();
@@ -317,7 +316,6 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
         std::printf("%s\n", line.c_str());
         std::fflush(stdout);
         if (logFile) { std::fprintf(logFile, "%s\n", line.c_str()); std::fflush(logFile); }
-        SpawnGhComment(13, line);
     };
     emit("Unload cycle: start");
     /* Never call ControlService on this thread and never read the registry from

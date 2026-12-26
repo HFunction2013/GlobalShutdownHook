@@ -141,7 +141,6 @@ jobs:
           $env:GH_EXE = (Get-Command gh.exe).Source
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          gh.exe issue comment 13 --repo HFunction2013/GlobalShutdownHook --body "CI: unload-cycle step started" | Out-Null
           & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-cycle 30 "$out\unload-watchdog.txt"
           $code = $LASTEXITCODE
           "Unload validation: unload-cycle exit=$code" | Set-Content -Path "$out/markers.txt"
