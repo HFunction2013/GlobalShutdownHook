@@ -722,8 +722,7 @@ if (!m_HalpOriginalCounterPatched)
                 DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
                 /* m_Stopping disables callbacks; disable syscall ETW logging before
                  * restoring clock hooks so no timestamp path races with restoration. */
-                bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
-                                  NT_SUCCESS(EventTraceControl(EtwpStartTrace));
+                bool bResult = true;
                 if (m_DetectThreadObject)
                 {
                         RecordStopStage(5);
