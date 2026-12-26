@@ -40,7 +40,15 @@ static void SpawnGhComment(int issue, const std::string& message) {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi = {};
-    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE,
+    wchar_t ghPath[MAX_PATH] = {};
+    wchar_t appBuffer[MAX_PATH] = {};
+    LPCWSTR appName = nullptr;
+    DWORD ghLen = GetEnvironmentVariableW(L"GH_EXE", ghPath, MAX_PATH);
+    if (ghLen > 0 && ghLen < MAX_PATH) {
+        wcscpy_s(appBuffer, ghPath);
+        appName = appBuffer;
+    }
+    if (CreateProcessW(appName, &cmd[0], nullptr, nullptr, FALSE,
                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);

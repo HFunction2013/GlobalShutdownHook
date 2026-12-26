@@ -6,6 +6,7 @@ param(
     [switch]$KeepLoaded
 )
 $ErrorActionPreference = 'Continue'
+$env:GH_EXE = (Get-Command gh.exe).Source
 New-Item -ItemType Directory -Force -Path $ResultDirectory | Out-Null
 $log = Join-Path $ResultDirectory 'probe.log'
 $stdout = Join-Path $ResultDirectory 'probe.stdout.txt'

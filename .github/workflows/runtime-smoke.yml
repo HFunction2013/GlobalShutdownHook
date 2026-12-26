@@ -112,6 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $env:GH_EXE = (Get-Command gh.exe).Source
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
