@@ -716,148 +716,23 @@ if (!m_HalpOriginalCounterPatched)
                 RecordStopStage(1);
                 m_Stopping = true;
                 m_DetectThreadStatus = false;
-                if (m_DetectThreadEventInit) KeSetEvent(&m_DetectThreadEvent, IO_NO_INCREMENT, FALSE);
-
                 RecordStopStage(2);
-                DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
-                /* m_Stopping disables callbacks; disable syscall ETW logging before
-                 * restoring clock hooks so no timestamp path races with restoration. */
-                bool bResult = true;
-                if (m_DetectThreadObject)
-                {
-                        RecordStopStage(5);
-                        DbgPrintEx(0, 0, "[%s] Wait For Detect Thread Termination \n", __FUNCTION__);
-                        KeWaitForSingleObject(m_DetectThreadObject, Executive, KernelMode, false, NULL);
-                        UNICODE_STRING usObfDereferenceObject = RTL_CONSTANT_STRING(L"ObfDereferenceObject");
-                        ObfDereferenceObjectPtr fnObfDereferenceObject = (ObfDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObfDereferenceObject);
-                        if (fnObfDereferenceObject)
-                        {
-                                fnObfDereferenceObject(m_DetectThreadObject);
-                        }
-                        else
-                        {
-                                UNICODE_STRING usObDereferenceObject = RTL_CONSTANT_STRING(L"ObDereferenceObject");
-                                ObDereferenceObjectPtr fnObDereferenceObject = (ObDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObDereferenceObject);
-                                if (fnObDereferenceObject)
-                                {
-                                        fnObDereferenceObject(m_DetectThreadObject);
-                                }
-                        }
-                        m_DetectThreadObject = NULL;
-                        RecordStopStage(6);
-                        DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
-                }
-
-
                 if (m_GetCpuClock && m_GetCpuClockPatched)
                 {
                         *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
                         m_GetCpuClockPatched = false;
                 }
                 RecordStopStage(3);
-                DbgPrintEx(0, 0, "[%s] Restore GetCpuClock is  %p \n", __FUNCTION__, m_GetCpuClock ? *m_GetCpuClock : nullptr);
-
                 if (m_BuildNumber > 18363)
                 {
-                        if (m_OriginalHalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE &&
-                            m_HalpPerformanceCounterType && m_HalpCounterTypePatched)
-                        {
-                                // Capture the current timeline while the hook is still
-                                // active, then restore the original counter source and
-                                // cancel any QPC discontinuity in either direction.
-                                // A backward jump is just as dangerous as a forward one:
-                                // queued timers effectively never fire.
-                                LARGE_INTEGER beforeRestore = KeQueryPerformanceCounter(NULL);
-                                *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
-                                m_HalpCounterTypePatched = false;
-                                if (m_HalpOriginalCounterPatched && m_HalpOriginalPerformanceCounter)
-                                {
-                                        *(unsigned long long*)m_HalpOriginalPerformanceCounter = m_OriginalHalpOriginalPerformanceCounter;
-                                        m_HalpOriginalCounterPatched = false;
-                                }
-                                LARGE_INTEGER afterRestore = KeQueryPerformanceCounter(NULL);
-                                LONGLONG delta = afterRestore.QuadPart - beforeRestore.QuadPart;
-                                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
-                                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
-                                        L"AuxQpcBefore", REG_QWORD, &beforeRestore.QuadPart, sizeof(LONGLONG));
-                                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
-                                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
-                                        L"AuxQpcAfter", REG_QWORD, &afterRestore.QuadPart, sizeof(LONGLONG));
-                                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
-                                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
-                                        L"AuxQpcDelta", REG_QWORD, &delta, sizeof(LONGLONG));
-                                DbgPrintEx(0, 0, "[%s] QPC before=%lld after=%lld delta=%lld\n",
-                                           __FUNCTION__, beforeRestore.QuadPart, afterRestore.QuadPart, delta);
-                                if (m_QpcPointer && (delta > HALP_PERFORMANCE_COUNTER_BASE_RATE || delta < -HALP_PERFORMANCE_COUNTER_BASE_RATE))
-                                {
-                                        // Cancel the discontinuity in the global QPC bias
-                                        // so both kernel timers and user-mode QPC see the
-                                        // same continuous timeline as before unloading.
-                                        *m_QpcPointer -= delta;
-                                        DbgPrintEx(0, 0, "[%s] Corrected QPC bias by %lld (bias now %lld)\n",
-                                                   __FUNCTION__, -delta, *m_QpcPointer);
-                                }
-                                if (m_QpcMdl && m_QpcPointer)
-                                {
-                                        MmUnmapLockedPages(m_QpcPointer, m_QpcMdl);
-                                        IoFreeMdl(m_QpcMdl);
-                                        m_QpcMdl = NULL;
-                                        m_QpcPointer = NULL;
-                                }
-                                if (m_HalpOriginalPerformanceCounterCopy)
-                                {
-                                        ExFreePoolWithTag((PVOID)m_HalpOriginalPerformanceCounterCopy, 'freP');
-                                        m_HalpOriginalPerformanceCounterCopy = 0;
-                                }
-                        }
-                        else if (m_OriginalHalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE &&
-                                 m_HalpCounterTypePatched && m_HalpPerformanceCounterType)
-                        {
-                                *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
-                                m_HalpCounterTypePatched = false;
-                        }
-
-                        // Restore callbacks only after the counter type no longer
-                        // routes QPC through the hooked Hvl path, so no CPU can call
-                        // a driver function while the hooks are being removed.
                         if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
                         {
                                 *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
                                 m_HvlGetQpcBiasPatched = false;
-                                DbgPrintEx(0, 0, "[%s] Restore HvlGetQpcBias is %p \n", __FUNCTION__, m_OriginalHvlGetQpcBias);
-                        }
-                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched)
-                        {
-                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
-                                m_HvlpRefTimePatched = false;
-                                DbgPrintEx(0, 0, "[%s] Restore HvlpGetReferenceTimeUsingTscPage Value is 0x%llX \n", __FUNCTION__, m_OriginalHvlpGetReferenceTimeUsingTscPage);
                         }
                 }
                 RecordStopStage(4);
-                {
-                        /* Give any CPU that already loaded the old callback pointer a
-                         * short grace window to leave driver code before draining. */
-                        unsigned long long graceStart = __rdtsc();
-                        while ((__rdtsc() - graceStart) < 250000000ULL) { YieldProcessor(); }
-                }
-
-                /* New callbacks are rejected above; drain any that already entered. */
-                RecordStopStage(7);
-                while (InterlockedCompareExchange(&m_ActiveCallbacks, 0, 0) != 0)
-                {
-                        YieldProcessor();
-                }
-                RecordStopStage(8);
-
-                if (bResult)
-                {
-                        DbgPrintEx(0, 0, "[%s] Stop Finished! \n", __FUNCTION__);
-                }
-                else
-                {
-                        DbgPrintEx(0, 0, "[%s] Stop Failed! \n", __FUNCTION__);
-                }
-                return bResult;
+                return true;
         }
 
 }
