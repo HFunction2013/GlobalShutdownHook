@@ -11,4 +11,7 @@ namespace KHook
 
 	// 结束拦截函数调用
 	bool Stop();
+
+	// Read-only diagnostic stage for issue #13 runtime validation.
+	unsigned long GetStopStage();
 }

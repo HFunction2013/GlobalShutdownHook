@@ -1,0 +1,142 @@
+name: Runtime smoke (isolated)
+
+on:
+  push:
+    branches: [ci/runtime-smoke-12]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  build-and-probe:
+    name: ${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [unload, dkom]
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Restore cached Windows SDK layout
+        id: cache-sdk
+        uses: actions/cache@v5
+        with:
+          path: C:\winsdk-layout\10.0.26100.0
+          key: winsdk-10.0.26100.0-layout-v1
+          restore-keys: winsdk-10.0.26100.0-layout-
+
+      - name: Download Windows SDK layout on cache miss
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        shell: powershell
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $sdkExe = Join-Path $env:TEMP 'winsdksetup.exe'
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/?linkid=2320455' -OutFile $sdkExe
+          $p = Start-Process $sdkExe -ArgumentList '/layout','C:\winsdk-layout\10.0.26100.0','/quiet' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "SDK layout failed: $($p.ExitCode)" }
+
+      - name: Install Windows SDK and WDK headers
+        shell: powershell
+        run: |
+          $p = Start-Process 'C:\winsdk-layout\10.0.26100.0\winsdksetup.exe' -ArgumentList '/features','+','/quiet','/norestart' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "SDK installation failed: $($p.ExitCode)" }
+          if (-not (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km\ntifs.h')) {
+            throw 'WDK kernel headers are unavailable'
+          }
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - name: Build release binaries without changing signing policy
+        shell: cmd
+        run: msbuild GlobalShutdownHook.sln /p:Configuration=Release /p:Platform=x64 /m /v:minimal /nologo
+
+      - name: Compile CI-only user-mode probe
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /W4 /EHsc ci\runtime-probe.cpp /Fe:bin\x64\Release\RuntimeProbe.exe /link Advapi32.lib
+
+      - name: Load and query test-signed GSH only
+        if: matrix.scenario == 'unload'
+        shell: pwsh
+        run: ./ci/runtime-smoke.ps1 -OnlyDriver GlobalShutdownHook -LoadOnly -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-gsh"
+
+      - name: Validate GSH password gates
+        if: matrix.scenario == 'unload'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" gsh-auth
+          if ($LASTEXITCODE -ne 0) { throw "GSH password gate validation failed with exit $LASTEXITCODE" }
+
+      - name: Upload GSH runtime evidence
+        if: always() && matrix.scenario == 'unload'
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-gsh-issue-12
+          path: runtime-smoke-gsh/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Load test-signed Auxiliary only
+        shell: pwsh
+        run: ./ci/runtime-smoke.ps1 -OnlyDriver Auxiliary -LoadOnly -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-load"
+
+      - name: Capture Auxiliary startup diagnostics
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-load"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          reg.exe query HKLM\SOFTWARE\GlobalShutdownHook /s 2>&1 | Out-File -Encoding utf8 "$out/aux-registry.txt"
+
+      - name: Upload Auxiliary load evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-auxiliary-load-issue-12-${{ matrix.scenario }}
+          path: runtime-smoke-auxiliary-load/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Probe Auxiliary PPL write and read-back
+        if: matrix.scenario == 'dkom'
+        shell: pwsh
+        timeout-minutes: 2
+        run: ./ci/aux-probe.ps1 -Test ppl -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/ppl"
+
+      - name: Probe repeated DKOM hide, restore, and process exits
+        if: matrix.scenario == 'dkom'
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./ci/aux-probe.ps1 -Test dkom -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/dkom"
+
+      - name: Probe Auxiliary terminate filtering
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./ci/aux-probe.ps1 -Test terminate -KeepLoaded -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/terminate"
+
+      - name: Validate Auxiliary unload cycle
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-cycle 30 "$out\unload-watchdog.txt"
+          $code = $LASTEXITCODE
+          "Unload validation: unload-cycle exit=$code" | Set-Content -Path "$out/markers.txt"
+          if ($code -ne 0) { throw "Auxiliary unload validation failed with exit $code" }
+
+      - name: Upload Auxiliary runtime and unload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-smoke-auxiliary-results-${{ matrix.scenario }}
+          path: runtime-smoke-auxiliary-probe/
+          if-no-files-found: error
+          retention-days: 30

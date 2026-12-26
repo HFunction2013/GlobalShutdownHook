@@ -225,10 +225,17 @@ static BOOL IsPasswordSet(void) {
     if(OpenDrivers()&&DoIoctl(g_hDriver,IOCTL_GSH_QUERY_LOCK_STATUS,NULL,0,&st,sizeof(st))) return st.PasswordSet?TRUE:FALSE;
     return FALSE;
 }
-static BOOL UnlockWithPassword(HINSTANCE hInst) {
-    if(!IsPasswordSet()) { WCHAR empty[1]={0}; return DoIoctl(g_hDriver,IOCTL_GSH_UNLOCK,empty,sizeof(WCHAR),NULL,0); }
+static BOOL PromptAndVerifyPassword(HINSTANCE hInst, const WCHAR* title, const WCHAR* label, WCHAR* out, DWORD outChars) {
+    if(!OpenDrivers() || !IsPasswordSet()) return FALSE;
     WCHAR password[256]={0};
-    if(DLG_RESULT_OK!=ShowModalDialog(hInst,L"Enter Password",L"Password:",NULL,NULL,1,TRUE,password,NULL,NULL)) return FALSE;
+    if(DLG_RESULT_OK!=ShowModalDialog(hInst,title,label,NULL,NULL,1,TRUE,password,NULL,NULL)) return FALSE;
+    if(!DoIoctl(g_hDriver,IOCTL_GSH_VERIFY_PASS,(PVOID)password,(DWORD)((wcslen(password)+1)*sizeof(WCHAR)),NULL,0)) return FALSE;
+    if(out&&outChars) wcscpy_s(out,outChars,password);
+    return TRUE;
+}
+static BOOL UnlockWithPassword(HINSTANCE hInst) {
+    WCHAR password[256]={0};
+    if(!PromptAndVerifyPassword(hInst,L"Enter Password",L"Password:",password,256)) return FALSE;
     return DoIoctl(g_hDriver,IOCTL_GSH_UNLOCK,(PVOID)password,(DWORD)((wcslen(password)+1)*sizeof(WCHAR)),NULL,0);
 }
 
@@ -255,9 +262,12 @@ static void CmdUnlock(HINSTANCE hInst) {
     if(UnlockWithPassword(hInst)) LogOutput(L"[OK] System UNLOCKED.\n");
     else LogOutput(L"[ERROR] Unlock failed (wrong password or cancelled).\n");
 }
-static void CmdUnhook(void) {
+static void CmdUnhook(HINSTANCE hInst) {
     if(!OpenDrivers()) { LogOutput(L"[ERROR] Driver not loaded.\n"); return; }
-    if(DoIoctl(g_hDriver,IOCTL_GSH_UNHOOK_ALL,NULL,0,NULL,0)) LogOutput(L"[OK] All hooks removed.\n");
+    if(!IsPasswordSet()) { LogOutput(L"[ERROR] Unhook denied: no password configured. Set a password first.\n"); return; }
+    WCHAR password[256]={0};
+    if(!PromptAndVerifyPassword(hInst,L"Unhook All",L"Enter password to unhook:",password,256)) { LogOutput(L"[ERROR] Unhook cancelled or wrong password.\n"); return; }
+    if(DoIoctl(g_hDriver,IOCTL_GSH_UNHOOK_ALL,(PVOID)password,(DWORD)((wcslen(password)+1)*sizeof(WCHAR)),NULL,0)) LogOutput(L"[OK] All hooks removed. Driver UNLOCKED.\n");
     else LogOutput(L"[ERROR] Unhook failed: %lu\n", GetLastError());
 }
 static void CmdList(void) {
@@ -344,10 +354,16 @@ static void CmdMonitorToggle(void) {
 
 static void CmdShutdownNow(HINSTANCE hInst) {
     if(!OpenDrivers()) { LogOutput(L"[ERROR] Driver not loaded.\n"); return; }
+    if(!IsPasswordSet()) { LogOutput(L"[ERROR] SHUTDOWN_NOW denied: no password configured. Set a password first.\n"); return; }
+    GSH_LOCK_STATUS st;
+    if(!DoIoctl(g_hDriver,IOCTL_GSH_QUERY_LOCK_STATUS,NULL,0,&st,sizeof(st)) || st.LockState==GSH_LOCKED) {
+        LogOutput(L"[ERROR] SHUTDOWN_NOW denied: driver is locked; unlock with password first.\n"); return;
+    }
     if(!ShowConfirmDialog(hInst,L"WARNING",L"This will force a system shutdown IMMEDIATELY.\n\nContinue?")) return;
     WCHAR password[256]={0};
-    if(IsPasswordSet()) {
-        if(DLG_RESULT_OK!=ShowModalDialog(hInst,L"Shutdown Now",L"Enter password to confirm:",NULL,NULL,1,TRUE,password,NULL,NULL)) return;
+    if(DLG_RESULT_OK!=ShowModalDialog(hInst,L"Shutdown Now",L"Enter password to confirm:",NULL,NULL,1,TRUE,password,NULL,NULL)) return;
+    if(g_hAux!=INVALID_HANDLE_VALUE && !DoIoctl(g_hAux,IOCTL_AUX_ARM_SHUTDOWN,(PVOID)password,(DWORD)((wcslen(password)+1)*sizeof(WCHAR)),NULL,0)) {
+        LogOutput(L"[ERROR] SHUTDOWN_NOW failed: Auxiliary rejected password: %lu\n", GetLastError()); return;
     }
     if(DoIoctl(g_hDriver,IOCTL_GSH_SHUTDOWN_NOW,(PVOID)password,(DWORD)((wcslen(password)+1)*sizeof(WCHAR)),NULL,0))
         LogOutput(L"Shutdown initiated...\n");
@@ -393,7 +409,7 @@ static void CmdInit(HINSTANCE hInst) {
             DWORD bytes=0; HANDLE pidHandle=(HANDLE)(ULONG_PTR)bgSrvPid;
             DeviceIoControl(hAux,IOCTL_AUX_SET_BGSRV_PID,&pidHandle,sizeof(pidHandle),NULL,0,&bytes,NULL);
             LogOutput(L"[OK] BgSrv PID registered with Auxiliary.\n");
-            AUX_PROTECTION_INPUT prot; ZeroMemory(&prot,sizeof(prot)); prot.Pid=pidHandle; prot.ProtectionLevel=PROTECTION_LEVEL_WINTCB;
+            AUX_PROTECTION_INPUT prot; ZeroMemory(&prot,sizeof(prot)); prot.Pid=pidHandle; prot.ProtectionLevel=AUX_PROTECTION_LEVEL_WINTCB;
             if(DeviceIoControl(hAux,IOCTL_AUX_SET_PROTECTION,&prot,sizeof(prot),NULL,0,&bytes,NULL)) LogOutput(L"[OK] BgSrv set to WinTCB protected (PPL).\n");
             else LogOutput(L"[WARN] Set WinTCB protection failed: %lu\n", GetLastError());
             AUX_HIDE_INPUT hide; ZeroMemory(&hide,sizeof(hide)); hide.Pid=pidHandle;
@@ -407,14 +423,24 @@ static void CmdInit(HINSTANCE hInst) {
 
 static void CmdQuit(HINSTANCE hInst) {
     if(!OpenDrivers()) { LogOutput(L"[ERROR] Driver not loaded.\n"); return; }
+    if(!IsPasswordSet()) { LogOutput(L"[ERROR] Quit denied: no password configured. Set a password first.\n"); return; }
     if(!ShowConfirmDialog(hInst,L"Confirm Quit",L"This will unlock, unhook, stop BgSrv, and unload ALL drivers.\n\nContinue?")) return;
-    if(!UnlockWithPassword(hInst)) { LogOutput(L"[ERROR] Unlock failed. Cannot quit.\n"); return; }
+    WCHAR password[256]={0};
+    if(DLG_RESULT_OK!=ShowModalDialog(hInst,L"Confirm Quit",L"Enter password to quit:",NULL,NULL,1,TRUE,password,NULL,NULL)) { LogOutput(L"[ERROR] Quit cancelled.\n"); return; }
+    DWORD pwdLen=(DWORD)((wcslen(password)+1)*sizeof(WCHAR));
+    if(!DoIoctl(g_hDriver,IOCTL_GSH_UNLOCK,(PVOID)password,pwdLen,NULL,0)) { LogOutput(L"[ERROR] Quit denied: wrong password.\n"); return; }
     LogOutput(L"[1/6] Password verified. Driver UNLOCKED.\n");
-    DoIoctl(g_hDriver,IOCTL_GSH_UNHOOK_ALL,NULL,0,NULL,0);
+    if(!DoIoctl(g_hDriver,IOCTL_GSH_UNHOOK_ALL,(PVOID)password,pwdLen,NULL,0)) { LogOutput(L"[ERROR] Unhook failed: %lu. Cannot quit.\n", GetLastError()); return; }
     LogOutput(L"[2/6] All hooks removed.\n");
     {
         HANDLE hGsh=CreateFileW(GSH_WIN32_NAME,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
-        if(hGsh!=INVALID_HANDLE_VALUE) { DWORD bytes=0; DeviceIoControl(hGsh,IOCTL_GSH_REQUEST_EXIT,NULL,0,NULL,0,&bytes,NULL); CloseHandle(hGsh); LogOutput(L"[3/6] Exit request sent to BgSrv.\n"); }
+        if(hGsh!=INVALID_HANDLE_VALUE) {
+            DWORD bytes=0;
+            BOOL ok=DeviceIoControl(hGsh,IOCTL_GSH_REQUEST_EXIT,(PVOID)password,pwdLen,NULL,0,&bytes,NULL);
+            CloseHandle(hGsh);
+            if(!ok) { LogOutput(L"[ERROR] Exit request rejected: %lu. Cannot quit.\n", GetLastError()); return; }
+            LogOutput(L"[3/6] Exit request sent to BgSrv.\n");
+        }
         for(int i=0;i<25;i++) {
             Sleep(200); HANDLE hSnap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
             if(hSnap==INVALID_HANDLE_VALUE) break;
@@ -425,7 +451,13 @@ static void CmdQuit(HINSTANCE hInst) {
         }
     }
     HANDLE hAux=CreateFileW(AUX_WIN32_NAME,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
-    if(hAux!=INVALID_HANDLE_VALUE) { DWORD bytes=0; DeviceIoControl(hAux,IOCTL_AUX_SET_QUITTING,NULL,0,NULL,0,&bytes,NULL); LogOutput(L"[4/6] Auxiliary QUITTING state set.\n"); CloseHandle(hAux); }
+    if(hAux!=INVALID_HANDLE_VALUE) {
+        DWORD bytes=0;
+        BOOL ok=DeviceIoControl(hAux,IOCTL_AUX_SET_QUITTING,(PVOID)password,pwdLen,NULL,0,&bytes,NULL);
+        CloseHandle(hAux);
+        if(!ok) { LogOutput(L"[ERROR] Auxiliary rejected quitting password: %lu. Cannot quit.\n", GetLastError()); return; }
+        LogOutput(L"[4/6] Auxiliary QUITTING state set.\n");
+    }
     WCHAR driverPath[MAX_PATH]; GetModuleFileNameW(NULL,driverPath,MAX_PATH);
     WCHAR* slash=wcsrchr(driverPath,L'\\');
     if(slash) { *(slash+1)=L'\0'; wcscat_s(driverPath,MAX_PATH,L"GlobalShutdownHook.sys"); }
@@ -465,10 +497,11 @@ static void CmdSetPassword(HINSTANCE hInst) {
 
 static void CmdRemovePassword(HINSTANCE hInst) {
     if(!OpenDrivers()) { LogOutput(L"[ERROR] Driver not loaded.\n"); return; }
-    if(!ShowConfirmDialog(hInst,L"Remove Password",L"Are you sure you want to remove the password?\n\nAnyone will be able to unlock/quit.")) return;
+    if(!ShowConfirmDialog(hInst,L"Remove Password",L"Are you sure you want to remove the password?\n\nPrivileged close/quit actions will remain blocked until a new password is set.")) return;
     WCHAR password[256]={0};
-    if(IsPasswordSet()) { if(DLG_RESULT_OK!=ShowModalDialog(hInst,L"Remove Password",L"Current Password:",NULL,NULL,1,TRUE,password,NULL,NULL)) return; }
-    if(DoIoctl(g_hDriver,IOCTL_GSH_RM_PASS,(PVOID)password,(DWORD)((wcslen(password)+1)*sizeof(WCHAR)),NULL,0)) LogOutput(L"[OK] Password removed.\n");
+    if(!IsPasswordSet()) { LogOutput(L"[ERROR] No password is currently set.\n"); return; }
+    if(DLG_RESULT_OK!=ShowModalDialog(hInst,L"Remove Password",L"Current Password:",NULL,NULL,1,TRUE,password,NULL,NULL)) return;
+    if(DoIoctl(g_hDriver,IOCTL_GSH_RM_PASS,(PVOID)password,(DWORD)((wcslen(password)+1)*sizeof(WCHAR)),NULL,0)) LogOutput(L"[OK] Password removed. Privileged close/quit actions remain blocked until a new password is set.\n");
     else LogOutput(L"[ERROR] Remove password failed: %lu\n", GetLastError());
 }
 
@@ -508,7 +541,7 @@ static void HandleButtonClick(int id, HINSTANCE hInst) {
     case ID_BTN_SETPASS: CmdSetPassword(hInst); break;
     case ID_BTN_RMPASS: CmdRemovePassword(hInst); break;
     case ID_BTN_CLEAR: CmdClearFailures(); break;
-    case ID_BTN_UNHOOK: CmdUnhook(); break;
+    case ID_BTN_UNHOOK: CmdUnhook(hInst); break;
     case ID_BTN_TEST: CmdTestExitWindows(); break;
     case ID_BTN_TESTADVAPI: CmdTestAdvapi(); break;
     case ID_BTN_MONITOR: CmdMonitorToggle(); break;
@@ -617,6 +650,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0; }
     /* issue #6: return cached brushes (previously leaked a brush per message). */
     case WM_CTLCOLOREDIT: case WM_CTLCOLORSTATIC: { HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_SURFACE); SetTextColor(hdc,COLOR_TEXT); return (LRESULT)g_hbrSurface; }
+    case WM_CLOSE: {
+        if(!OpenDrivers()) { DestroyWindow(hWnd); return 0; }
+        if(!IsPasswordSet()) { LogOutput(L"[ERROR] Close denied: no password configured. Set a password first.\n"); return 0; }
+        WCHAR password[256]={0};
+        if(!PromptAndVerifyPassword(s_hInst,L"Close Program",L"Enter password to close:",password,256)) { LogOutput(L"[ERROR] Close denied: wrong password or cancelled.\n"); return 0; }
+        DestroyWindow(hWnd);
+        return 0;
+    }
     case WM_DESTROY: if(g_bMonitoring) KillTimer(hWnd,ID_TIMER_MONITOR); CloseDrivers();
         if(g_hFont)DeleteObject(g_hFont); if(g_hFontBold)DeleteObject(g_hFontBold);
         if(g_hFontSmall)DeleteObject(g_hFontSmall); if(g_hFontOutput)DeleteObject(g_hFontOutput);

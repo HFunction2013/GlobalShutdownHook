@@ -7,7 +7,10 @@ namespace KHook
         InfinityCallbackPtr m_InfinityCallback = nullptr;
         unsigned long m_BuildNumber = 0;
         void* m_SystemCallTable = nullptr;
-        bool m_DetectThreadStatus = true;
+        volatile bool m_DetectThreadStatus = true;
+        volatile bool m_Stopping = false;
+        volatile bool m_Stopped = false;
+        volatile LONG m_ActiveCallbacks = 0;
         void* m_EtwpDebuggerData = nullptr;
         void* m_CkclWmiLoggerContext = nullptr;
         void** m_EtwpDebuggerDataSilo = nullptr;
@@ -28,10 +31,26 @@ namespace KHook
         unsigned long long m_OriginalHvlpGetReferenceTimeUsingTscPage = 0;
         typedef __int64 (*FHvlGetQpcBias)();
         FHvlGetQpcBias m_OriginalHvlGetQpcBias = nullptr;
+        unsigned long long m_OriginalHalpOriginalPerformanceCounter = 0;
+        static void AuxHookWriteDiag(const wchar_t* Name, unsigned long long Value)
+        {
+                RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook");
+                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                        Name, REG_QWORD, &Value, sizeof(Value));
+        }
+
+        bool m_HvlGetQpcBiasPatched = false;
+        bool m_HvlpRefTimePatched = false;
+        bool m_HalpOriginalCounterPatched = false;
+        bool m_HalpCounterTypePatched = false;
+        bool m_GetCpuClockPatched = false;
         CLIENT_ID m_ClientId = { 0 };
+        KEVENT m_DetectThreadEvent;
+        bool m_DetectThreadEventInit = false;
 
         // 修改跟踪设置
-        NTSTATUS EventTraceControl(ETWP_TRACE_TYPE nType)
+        NTSTATUS EventTraceControl(ETWP_TRACE_TYPE nType, bool enableSystemCall = true)
         {
                 const unsigned long nTag = 'VMON';
 
@@ -75,7 +94,7 @@ namespace KHook
 
                 // 执行操作
                 unsigned long nLength = 0;
-                if (nType == ETWP_TRACE_TYPE::EtwpUpdateTrace) pProperty->EnableFlags = EVENT_TRACE_FLAG_SYSTEMCALL;
+                if (nType == ETWP_TRACE_TYPE::EtwpUpdateTrace && enableSystemCall) pProperty->EnableFlags = EVENT_TRACE_FLAG_SYSTEMCALL;
                 NTSTATUS ntStatus = NtTraceControl(nType, pProperty, PAGE_SIZE, pProperty, PAGE_SIZE, &nLength);
 
                 // 释放内存空间
@@ -86,10 +105,28 @@ namespace KHook
         }
 
         // 我们的替换函数,针对的是从Win7到Win10 1909的系统
+        bool EnterHookCallback()
+        {
+                if (m_Stopping) return false;
+                InterlockedIncrement(&m_ActiveCallbacks);
+                if (m_Stopping)
+                {
+                        InterlockedDecrement(&m_ActiveCallbacks);
+                        return false;
+                }
+                return true;
+        }
+
+        void LeaveHookCallback()
+        {
+                InterlockedDecrement(&m_ActiveCallbacks);
+        }
+
         unsigned long long SelfGetCpuClock()
         {
                 // 放过内核模式的调用
                 if (ExGetPreviousMode() == KernelMode) return __rdtsc();
+                if (!EnterHookCallback()) return __rdtsc();
 
                 // 拿到当前线程
                 PKTHREAD pCurrentThread = (PKTHREAD)__readgsqword(0x188);
@@ -160,24 +197,38 @@ namespace KHook
                         // 跳出循环
                         break;
                 }
+                LeaveHookCallback();
 
                 // 调用原函数
                 return __rdtsc();
         }
 
         // 我们的替换函数,针对的是Win 1919往上的系统
+        __int64 ReadRealHvlGetQpcBias()
+        {
+                // Call the original HvlGetQpcBias implementation so the exact
+                // per-build HV reference page layout is preserved.
+                if (m_OriginalHvlGetQpcBias)
+                        return m_OriginalHvlGetQpcBias();
+                if (m_HvlpReferenceTscPage && *((unsigned long long*)m_HvlpReferenceTscPage) != 0)
+                        return *((unsigned long long*)(*((unsigned long long*)m_HvlpReferenceTscPage)) + 3);
+                return 0;
+        }
+
         EXTERN_C __int64 FakeHvlGetQpcBias()
         {
-                // 我们的过滤函数
+                // While Stop() is waiting for the detect thread, the hook pointer
+                // is still installed. Returning 0 because m_Stopping blocks
+                // EnterHookCallback freezes QPC/timers and deadlocks that wait.
+                if (m_Stopping)
+                        return ReadRealHvlGetQpcBias();
+                if (!EnterHookCallback())
+                        return ReadRealHvlGetQpcBias();
+                // Our filter callback.
                 SelfGetCpuClock();
-
-                // 这里是真正HvlGetQpcBias做的事情
-                 //物理机上 HvlpReferenceTscPage指针值为空
-                if (*((unsigned long long*)m_HvlpReferenceTscPage) != 0)
-                {
-                        return *((unsigned long long*)(*((unsigned long long*)m_HvlpReferenceTscPage)) + 3);
-                }
-                return 0;
+                __int64 result = ReadRealHvlGetQpcBias();
+                LeaveHookCallback();
+                return result;
         }
 
         // 检测例程
@@ -186,7 +237,9 @@ namespace KHook
                 while (m_DetectThreadStatus)
                 {
                         // 线程常用休眠
-                        KUtils::Sleep(1000);
+                        LARGE_INTEGER detectTimeout; detectTimeout.QuadPart = -10000LL * 1000;
+                        KeWaitForSingleObject(&m_DetectThreadEvent, Executive, KernelMode, FALSE, &detectTimeout);
+                        if (!m_DetectThreadStatus) break;
                         // GetCpuClock还是一个函数指针
                         if (m_BuildNumber <= 18363)
                         {
@@ -435,7 +488,9 @@ namespace KHook
                                 (reinterpret_cast<char*>(addressHalpOriginalPerformanceCounter) + 7 + *reinterpret_cast<int*>(reinterpret_cast<char*>(addressHalpOriginalPerformanceCounter) + 3));
                         DbgPrintEx(0, 0, "[%s] HalpOriginalPerformanceCounter Is 0x%llX \n", __FUNCTION__, m_HalpOriginalPerformanceCounter);
                         if (!m_HalpOriginalPerformanceCounter) return false;
-                        DbgPrintEx(0, 0, "[%s] HalpOriginalPerformanceCounter Value Is 0x%llX \n", __FUNCTION__, *reinterpret_cast<unsigned long long*>(m_HalpOriginalPerformanceCounter));
+                        DbgPrintEx(0, 0, "[%s] m_HalpOriginalPerformanceCounter Value Is 0x%llX \n", __FUNCTION__, *reinterpret_cast<unsigned long long*>(m_HalpOriginalPerformanceCounter));
+if (!m_HalpOriginalCounterPatched)
+                                m_OriginalHalpOriginalPerformanceCounter = *reinterpret_cast<unsigned long long*>(m_HalpOriginalPerformanceCounter);
 
                         //HalpPerformanceCounter中类型的指针，后面进行修改时使用
                         m_HalpPerformanceCounterType = (ULONG*)((ULONG_PTR)(*(PVOID*)m_HalpPerformanceCounter) + HALP_PERFORMANCE_COUNTER_TYPE_OFFSET);
@@ -462,11 +517,14 @@ namespace KHook
                                 //分配一个同HalpPerformanceCounter一样的空间，用来替换HalpOriginalPerformanceCounter，
                                 //替换的数据中Type为 5, 倍数为基准的 10000000, 
                                 //ntoskrnl中的原逻辑为 HalpOriginalPerformanceCounter = HalpPerformanceCounter
-                                m_HalpOriginalPerformanceCounterCopy = (ULONGLONG)ExAllocatePoolWithTag(NonPagedPool, 0xFF, 'freP');
                                 if (!m_HalpOriginalPerformanceCounterCopy)
                                 {
-                                        DbgPrintEx(0, 0, "[%s] Allocate m_HalpOriginalPerformanceCounterReplace Failed!\n", __FUNCTION__);
-                                        return false;
+                                        m_HalpOriginalPerformanceCounterCopy = (ULONGLONG)ExAllocatePoolWithTag(NonPagedPool, 0xFF, 'freP');
+                                        if (!m_HalpOriginalPerformanceCounterCopy)
+                                        {
+                                                DbgPrintEx(0, 0, "[%s] Allocate m_HalpOriginalPerformanceCounterReplace Failed!\n", __FUNCTION__);
+                                                return false;
+                                        }
                                 }
                                 RtlZeroMemory((PVOID)m_HalpOriginalPerformanceCounterCopy, 0xFF);
                                 //设置基本速度，
@@ -503,6 +561,8 @@ namespace KHook
 
         bool Start()
         {
+                m_Stopping = false;
+                m_Stopped = false;
                 if (!m_InfinityCallback) return false;
 
                 // 无效指针
@@ -524,11 +584,16 @@ namespace KHook
                 */
                 // 保存GetCpuClock原始值,退出时好恢复
                 m_OriginalGetCpuClock = (unsigned long long)(*m_GetCpuClock);
+                AuxHookWriteDiag(L"AuxHookStartOldGetCpuClock", m_OriginalGetCpuClock);
+                AuxHookWriteDiag(L"AuxHookStartGetCpuClockAddr", (unsigned long long)m_GetCpuClock);
+                AuxHookWriteDiag(L"AuxHookStartWmiCtx", (unsigned long long)m_CkclWmiLoggerContext);
+                AuxHookWriteDiag(L"AuxHookStartTeardown", 0);
                 if (m_BuildNumber <= 18363)
                 {
                         // 直接修改函数指针
                         DbgPrintEx(0, 0, "[%s] GetCpuClock Is 0x%p\n", __FUNCTION__, *m_GetCpuClock);
                         *m_GetCpuClock = SelfGetCpuClock;
+                        m_GetCpuClockPatched = true;
                         DbgPrintEx(0, 0, "[%s] Update GetCpuClock Is 0x%p\n", __FUNCTION__, *m_GetCpuClock);
                 }
                 else
@@ -539,10 +604,24 @@ namespace KHook
                         *   该函数里面又有两个函数指针,第一个就是HvlGetQpcBias,就是我们的目标
                         */
                         *m_GetCpuClock = (void*)2;
+                        m_GetCpuClockPatched = true;
                         DbgPrintEx(0, 0, "[%s] Update GetCpuClock Is %p \n", __FUNCTION__, *m_GetCpuClock);
 
                         // 保存旧HvlGetQpcBias地址,方便后面清理的时候复原环境
                         m_OriginalHvlGetQpcBias = (HvlGetQpcBiasPtr)(*((unsigned long long*)m_HvlGetQpcBias));
+                        AuxHookWriteDiag(L"AuxHookStartHvlQpcBiasSlot", m_HvlGetQpcBias);
+                        AuxHookWriteDiag(L"AuxHookStartHvlQpcBiasPtr", (unsigned long long)m_OriginalHvlGetQpcBias);
+                        unsigned long long hvlPagePtr = 0;
+                        unsigned long long hvlPageBias = 0;
+                        if (m_HvlpReferenceTscPage && MmIsAddressValid((PVOID)m_HvlpReferenceTscPage))
+                        {
+                                hvlPagePtr = *(volatile unsigned long long*)m_HvlpReferenceTscPage;
+                                if (hvlPagePtr && MmIsAddressValid((PVOID)(hvlPagePtr + 0x18)))
+                                        hvlPageBias = *(volatile unsigned long long*)(hvlPagePtr + 0x18);
+                        }
+                        AuxHookWriteDiag(L"AuxHookStartHvlRefPageSlot", m_HvlpReferenceTscPage);
+                        AuxHookWriteDiag(L"AuxHookStartHvlRefPagePtr", hvlPagePtr);
+                        AuxHookWriteDiag(L"AuxHookStartHvlRefPageBias", hvlPageBias);
 
                         //物理机HvlpGetReferenceTimeUsingTscPage为空，在虚拟机上指向HvlGetReferenceTimeUsingTscPage函数，
                         //故在值为空时进行修改，但改为HvlGetReferenceTimeUsingTscPage后蓝屏，尝试改为NtYieldExecution但未导出，改ZwYieldExecution后导致重入错误，
@@ -551,9 +630,12 @@ namespace KHook
                         {
                                 //不能使用原来的HvlGetReferenceTimeUsingTscPage，在 HvlpGetReferenceTimeUsingTscPage 值为空时，函数里的有数据结构未初始化
                                 m_OriginalHvlpGetReferenceTimeUsingTscPage = *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage);
+                                AuxHookWriteDiag(L"AuxHookStartHvlRefFnSlot", m_HvlpGetReferenceTimeUsingTscPage);
+                                AuxHookWriteDiag(L"AuxHookStartHvlRefFnPtr", m_OriginalHvlpGetReferenceTimeUsingTscPage);
                                 if (m_OriginalHvlpGetReferenceTimeUsingTscPage == 0) //只在HvlpGetReferenceTimeUsingTscPage值为空时才设置，其它保持原始不变
                                 {
                                         *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = (ULONGLONG)FakeGetReferenceTimeUsingTscPage;
+                                        m_HvlpRefTimePatched = true;
                                         DbgPrintEx(0, 0, "[%s] Update HvlpGetReferenceTimeUsingTscPage Value : %p \n", __FUNCTION__, (PVOID)FakeGetReferenceTimeUsingTscPage);
                                 }
 
@@ -562,16 +644,20 @@ namespace KHook
 
                         //这个是性能计数器的类型 在虚拟机上为 7或者8 物理机上为 5 参见 HalpTimerSelectRoles 中的 HalpTimerFindIdealPerformanceCounterSource
                         m_OriginalHalpPerformanceCounterType = *m_HalpPerformanceCounterType;
+                        AuxHookWriteDiag(L"AuxHookStartHalpType", m_OriginalHalpPerformanceCounterType);
+                        AuxHookWriteDiag(L"AuxHookStartVmHalpType", m_VmHalpPerformanceCounterType);
                         DbgPrintEx(0, 0, "[%s] Original HalpPerformanceCounterType Value : %d\n", __FUNCTION__, m_OriginalHalpPerformanceCounterType);
                         if (*m_HalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE) //只在物理机的情况下进行修改
                         {
                                 //更改 HalpOriginalPerformanceCounter，原值为 m_HalpPerformanceCounter的值 
                                 *(unsigned long long*)m_HalpOriginalPerformanceCounter = m_HalpOriginalPerformanceCounterCopy;
+                                m_HalpOriginalCounterPatched = true;
                                 DbgPrintEx(0, 0, "[%s] Update HalpOriginalPerformanceCounter Value: %llX\n", __FUNCTION__, m_HalpOriginalPerformanceCounterCopy);
                                 LARGE_INTEGER li = KeQueryPerformanceCounter(NULL);
                                 DbgPrintEx(0, 0, "[%s] Tick Count %lld \n", __FUNCTION__, li.QuadPart);
                                 //需要把性能计数器类型改为虚拟机环境下的判断值，调整逻辑 参见 HalpTimerSelectRoles 中的 HalpTimerFindIdealPerformanceCounterSource
-                                *m_HalpPerformanceCounterType = m_VmHalpPerformanceCounterType;  //改为虚拟机环境中的类型，7或者8
+                                *m_HalpPerformanceCounterType = m_VmHalpPerformanceCounterType;
+                                m_HalpCounterTypePatched = true;  //改为虚拟机环境中的类型，7或者8
                                 DbgPrintEx(0, 0, "[%s] Update HalpPerformanceCounterType Value : %d\n", __FUNCTION__, m_VmHalpPerformanceCounterType);
                                 li = KeQueryPerformanceCounter(NULL);
                                 DbgPrintEx(0, 0, "[%s] Tick Count %lld \n", __FUNCTION__, li.QuadPart);
@@ -580,10 +666,19 @@ namespace KHook
 
                         // 设置钩子
                         *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)FakeHvlGetQpcBias;
+                        m_HvlGetQpcBiasPatched = true;
                         DbgPrintEx(0, 0, "[%s] Update HvlGetQpcBias Value is %p \n", __FUNCTION__, FakeHvlGetQpcBias);
 
                 }
 
+                AuxHookWriteDiag(L"AuxHookStartHvlRefPatched", m_HvlpRefTimePatched ? 1 : 0);
+                AuxHookWriteDiag(L"AuxHookStartHalpCounterPatched", m_HalpCounterTypePatched ? 1 : 0);
+                AuxHookWriteDiag(L"AuxHookStartDone", 1);
+                LARGE_INTEGER startQpc = KeQueryPerformanceCounter(NULL);
+                AuxHookWriteDiag(L"AuxHookStartQpc", (unsigned long long)startQpc.QuadPart);
+        if (m_BuildNumber <= 18363)
+        {
+                if (!m_DetectThreadEventInit) { KeInitializeEvent(&m_DetectThreadEvent, NotificationEvent, FALSE); m_DetectThreadEventInit = true; }
                 static bool s_IsThreadCreated = false;
                 if (!s_IsThreadCreated)
                 {
@@ -599,114 +694,86 @@ namespace KHook
                         else
                         {
                                 ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, NULL, KernelMode, (PVOID*)&m_DetectThreadObject, NULL);
+                                ZwClose(hThread);
                                 DbgPrintEx(0, 0, "[%s] Detect Routine Thread ID Is %d \n", __FUNCTION__, (int)m_ClientId.UniqueThread);
                                 DbgPrintEx(0, 0, "[%s] Detect Routine Thread Object Is %p \n", __FUNCTION__, m_DetectThreadObject);
                         }
 
                 }
 
+        }
                 return true;
         }
 
+        unsigned long m_StopStage = 0;
+        unsigned long GetStopStage() { return m_StopStage; }
+        void RecordStopStage(unsigned long Stage)
+        {
+                m_StopStage = Stage;
+                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                        L"AuxiliaryKHookStopStage", REG_DWORD, &Stage, sizeof(Stage));
+        }
+
+        // 停止锟斤拷锟斤拷锟竭筹拷
         bool Stop()
         {
-                // 停止检测线程
+                if (m_Stopped) return true;
+                RecordStopStage(1);
                 m_DetectThreadStatus = false;
-
-                bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) && NT_SUCCESS(EventTraceControl(EtwpStartTrace));
-                DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
-
-                if (m_DetectThreadObject)
-                {
-                        DbgPrintEx(0, 0, "[%s] Wait For Detect Thread Termination \n", __FUNCTION__);
-                        KeWaitForSingleObject(m_DetectThreadObject, Executive, KernelMode, false, NULL);
-                        //Win7 7600 系统为 ObDereferenceObject, Win7 7601及以上为ObfDereferenceObject
-                        //采用MmGetSystemRoutineAddress动态获取相应的函数地址，解决在Win7 7600上不能加载驱动问题
-                        UNICODE_STRING usObfDereferenceObject = RTL_CONSTANT_STRING(L"ObfDereferenceObject");
-                        ObfDereferenceObjectPtr fnObfDereferenceObject = (ObfDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObfDereferenceObject);
-                        if (fnObfDereferenceObject)
-                        {
-                                fnObfDereferenceObject(m_DetectThreadObject);
-                        }
-                        else
-                        {
-
-                                UNICODE_STRING usObDereferenceObject = RTL_CONSTANT_STRING(L"ObDereferenceObject");
-                                ObDereferenceObjectPtr fnObDereferenceObject = (ObDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObDereferenceObject);
-                                if (fnObDereferenceObject)
-                                {
-                                        fnObDereferenceObject(m_DetectThreadObject);
-                                }
-                                else
-                                {
-                                        DbgPrintEx(0, 0, "[%s] Can't Find ObDereferenceObject or ObfDereferenceObject \n", __FUNCTION__);
-                                }
-                        }
-                        /*ObDereferenceObject(m_DetectThreadObject);*/
-                        DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
-                }
-                //m_GetCpuClock值还原要在线程停止之后，否则可能还原后又被线程里的逻辑改为我们的函数了
-                *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
-                DbgPrintEx(0, 0, "[%s] Restore GetCpuClock is  %p \n", __FUNCTION__, *m_GetCpuClock);
-                // Win10 1909以上系统需要恢复环境
+                bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
+                                   NT_SUCCESS(EventTraceControl(EtwpStartTrace));
+                RecordStopStage(2);
                 if (m_BuildNumber > 18363)
                 {
-
-                        if (m_HvlpGetReferenceTimeUsingTscPage)
+                        /* Match InfinityHookPro restore order: restore the Hvl
+                         * callback while GetCpuClock is still 2, then switch the
+                         * logger back to its original clock source last. */
+                        if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
                         {
-                                //还原 HvlpGetReferenceTimeUsingTscPage的值为m_OriginalHvlpGetReferenceTimeUsingTscPage，也即 0
-                                if (m_OriginalHvlpGetReferenceTimeUsingTscPage == 0)
-                                {
-                                        *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
-                                        DbgPrintEx(0, 0, "[%s] Restore HvlpGetReferenceTimeUsingTscPage Value is  0x%llX \n", __FUNCTION__, m_OriginalHvlpGetReferenceTimeUsingTscPage);
-                                }
+                                *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
+                                m_HvlGetQpcBiasPatched = false;
                         }
-
-                        //只在物理机上进行以下还原
-                        if (m_OriginalHalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE)
+                        RecordStopStage(3);
+                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched && m_OriginalHvlpGetReferenceTimeUsingTscPage == 0)
                         {
-                                LARGE_INTEGER liBegin = KeQueryPerformanceCounter(NULL);
-                                DbgPrintEx(0, 0, "[%s] Tick Count Before Restore %lld \n", __FUNCTION__, liBegin.QuadPart);
-                                //还原 顺序保持下面的顺序
+                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
+                                m_HvlpRefTimePatched = false;
+                        }
+                        if (m_HalpOriginalPerformanceCounter && m_HalpOriginalCounterPatched)
+                        {
+                                *(unsigned long long*)m_HalpOriginalPerformanceCounter = m_OriginalHalpOriginalPerformanceCounter;
+                                m_HalpOriginalCounterPatched = false;
+                        }
+                        if (m_HalpPerformanceCounterType && m_HalpCounterTypePatched)
+                        {
                                 *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
-                                //不能还原m_HalpOriginalPerformanceCounter为原始的值 m_HalpPerformanceCounter, 
-                                //而需要保留m_HalpOriginalPerformanceCounter为m_HalpOriginalPerformanceCounterCopy的值
-                                //否则还原后计数器时间返回会比之前小很多导致死锁
-                                //*(unsigned long long*)m_HalpOriginalPerformanceCounter = m_HalpPerformanceCounter;
-
-                                LARGE_INTEGER liEndFix = KeQueryPerformanceCounter(NULL);
-                                //修正睡眠之后恢复正常停止时时间错误导致系统假死问题
-                                if (liEndFix.QuadPart - liBegin.QuadPart > HALP_PERFORMANCE_COUNTER_BASE_RATE)
-                                {
-                                        LONGLONG llQpcValue = *m_QpcPointer;
-                                        llQpcValue -= liEndFix.QuadPart - liBegin.QuadPart;
-                                        *m_QpcPointer = llQpcValue;
-                                        DbgPrintEx(0, 0, "[%s] Fix Qpc Value :%llX\n", __FUNCTION__, llQpcValue);
-                                }
-
-                                LARGE_INTEGER liEnd = KeQueryPerformanceCounter(NULL);
-                                DbgPrintEx(0, 0, "[%s] Restore HalpPerformanceCounterType Value is  %ld \n", __FUNCTION__, m_OriginalHalpPerformanceCounterType);
-                                DbgPrintEx(0, 0, "[%s] Tick Count After Restore %lld \n", __FUNCTION__, liEnd.QuadPart);
-                                if (m_QpcMdl)
-                                {
-                                        DbgPrintEx(0, 0, "[%s] Free Qpc Mdl\n", __FUNCTION__);
-                                        IoFreeMdl(m_QpcMdl);
-                                        m_QpcMdl = NULL;
-                                }
+                                m_HalpCounterTypePatched = false;
                         }
-                        *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
-                        DbgPrintEx(0, 0, "[%s] Restore HvlGetQpcBias is %p \n", __FUNCTION__, m_OriginalHvlGetQpcBias);
-
                 }
-
-                if (bResult)
+                if (m_GetCpuClock && m_GetCpuClockPatched)
                 {
-                        DbgPrintEx(0, 0, "[%s] Stop Finished! \n", __FUNCTION__);
+                        *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
+                        m_GetCpuClockPatched = false;
                 }
-                else
+                RecordStopStage(4);
+                m_Stopping = true;
+                /* Busy wait without timers so in-flight callbacks can leave. */
+                { unsigned long long s = __rdtsc(); while ((__rdtsc() - s) < 5000000000ULL) { YieldProcessor(); } }
+                if (m_HalpOriginalPerformanceCounterCopy)
                 {
-                        DbgPrintEx(0, 0, "[%s] Stop Failed! \n", __FUNCTION__);
+                        ExFreePoolWithTag((PVOID)m_HalpOriginalPerformanceCounterCopy, 'freP');
+                        m_HalpOriginalPerformanceCounterCopy = 0;
                 }
+                if (m_QpcPointer && m_QpcMdl)
+                {
+                        MmUnmapLockedPages((PVOID)m_QpcPointer, m_QpcMdl);
+                        IoFreeMdl(m_QpcMdl);
+                        m_QpcPointer = NULL;
+                        m_QpcMdl = NULL;
+                }
+                m_Stopped = true;
                 return bResult;
         }
+
 }

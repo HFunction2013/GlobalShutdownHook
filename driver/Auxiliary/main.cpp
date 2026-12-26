@@ -14,12 +14,21 @@
 #include "hook.hpp"
 #include "imports.hpp"
 #include "Auxiliary.h"
+#include "hde/hde64.h"
 
 /* ============================================================
  *  全局变量
  * ============================================================ */
 
 /* 原始 syscall 函数指针 */
+static volatile LONG g_UnloadStage = 0;
+static VOID RecordUnloadStage(LONG Stage)
+{
+    g_UnloadStage = Stage;
+    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+        L"AuxiliaryDriverUnloadStage", REG_DWORD, &Stage, sizeof(Stage));
+}
 static PVOID g_OriginalNtUnloadDriver = NULL;
 static PVOID g_OriginalNtTerminateProcess = NULL;
 static PVOID g_OriginalNtShutdownSystem = NULL;
@@ -35,6 +44,74 @@ static PVOID g_pNtInitiatePowerAction = NULL;
 static volatile LONG g_BlockedCount = 0;
 static HANDLE g_BgSrvPid = NULL;
 static volatile bool g_Quitting = false;
+
+/* Password gate for destructive Auxiliary operations (SET_QUITTING / ARM_SHUTDOWN).
+ * The authoritative password hash lives in GlobalShutdownHook.sys and is mirrored
+ * to HKLM\SOFTWARE\GlobalShutdownHook\PasswordHash. */
+#define AUX_FNV1A_64_OFFSET 0xcbf29ce484222325ULL
+#define AUX_FNV1A_64_PRIME  0x100000001b3ULL
+static ULONG64 AuxHashPassword(PCWSTR Password)
+{
+    ULONG64 hash = AUX_FNV1A_64_OFFSET;
+    if (!Password) return 0;
+    while (Password[0] != 0) {
+        PUCHAR bytes = (PUCHAR)Password;
+        for (int i = 0; i < (int)sizeof(WCHAR); i++) {
+            hash ^= bytes[i];
+            hash *= AUX_FNV1A_64_PRIME;
+        }
+        Password++;
+    }
+    if (hash == 0) hash = 1;
+    return hash;
+}
+
+static ULONG64 AuxGetSharedPasswordHash(VOID)
+{
+    ULONG64 value = 0xFFFFFFFFFFFFFFFFULL;
+    ULONG64 defaultValue = 0xFFFFFFFFFFFFFFFFULL;
+    RTL_QUERY_REGISTRY_TABLE table[2];
+    NTSTATUS status;
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"PasswordHash";
+    table[0].EntryContext = &value;
+    table[0].DefaultType = REG_QWORD;
+    table[0].DefaultData = &defaultValue;
+    table[0].DefaultLength = sizeof(defaultValue);
+    status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+                                    L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                                    table, NULL, NULL);
+    if (!NT_SUCCESS(status) || value == 0xFFFFFFFFFFFFFFFFULL) {
+#ifdef NDEBUG
+        return AuxHashPassword(L"FuckingShit");
+#else
+        return 0;
+#endif
+    }
+    return value;
+}
+
+static BOOLEAN AuxValidatePassword(PVOID Buffer, ULONG Length)
+{
+    PCWSTR password = (PCWSTR)Buffer;
+    ULONG chars;
+    BOOLEAN terminated = FALSE;
+    ULONG64 expected;
+    if (!Buffer || Length < sizeof(WCHAR)) return FALSE;
+    chars = Length / sizeof(WCHAR);
+    if (chars > 64) chars = 64;
+    for (ULONG i = 0; i < chars; i++) {
+        if (password[i] == 0) {
+            terminated = TRUE;
+            break;
+        }
+    }
+    if (!terminated) return FALSE;
+    expected = AuxGetSharedPasswordHash();
+    if (expected == 0) return FALSE;
+    return AuxHashPassword(password) == expected;
+}
 static PDEVICE_OBJECT g_DeviceObject = NULL;
 static UNICODE_STRING g_DosDeviceName;
 
@@ -200,6 +277,532 @@ static LONG AuxFindActiveProcessLinksOffset(void)
     return pidOffset + (LONG)sizeof(HANDLE);
 }
 
+typedef VOID (NTAPI *AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX)(PVOID PushLock, ULONG_PTR Flags);
+typedef VOID (NTAPI *AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX)(PVOID PushLock, ULONG_PTR Flags);
+
+static PVOID g_PspActiveProcessLock = NULL;
+static AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX g_AcquirePushLockExclusive = NULL;
+static AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX g_ReleasePushLockExclusive = NULL;
+static ULONG_PTR g_LockCandidate1 = 0;
+static ULONG_PTR g_LockCandidate2 = 0;
+static ULONG g_LockCandidateCount = 0;
+static ULONGLONG g_LockValueAtInit = 0;
+static ULONG_PTR g_NtBase = 0;
+static ULONG g_NtSize = 0;
+static ULONG g_RawLeaCount = 0;
+static ULONG_PTR g_RawLea1 = 0;
+static ULONG_PTR g_RawLea2 = 0;
+static ULONG g_RawLea1Flags = 0;
+static ULONG g_RawLea2Flags = 0;
+static ULONGLONG g_FunctionBytes[8] = {};
+static ULONG_PTR g_PsNextProcessAddress = 0;
+static ULONG_PTR g_PsNextProcessExAddress = 0;
+static ULONG_PTR g_PsNextProcessThreadAddress = 0;
+static ULONG g_ResolveStage = 0;
+static ULONG_PTR g_NtNextProcessAddress = 0;
+static ULONG g_NtNextLeaCount = 0;
+static ULONG_PTR g_NtNextLea[8] = {};
+static ULONG g_NtNextLeaFlags[8] = {};
+static ULONG g_NtNextCallCount = 0;
+static ULONG_PTR g_NtNextCalls[8] = {};
+static ULONGLONG g_NtNextBytes[16] = {};
+static AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX g_AcquirePushLockShared = NULL;
+static AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX g_ReleasePushLockShared = NULL;
+static ULONGLONG g_ServiceFnBytes[8] = {};
+static ULONG_PTR g_ServiceFnCall1 = 0;
+static ULONG_PTR g_ServiceFnCall2 = 0;
+static ULONG_PTR g_ServiceCand3 = 0;
+static ULONG g_ServiceSectionRva = 0;
+static ULONG g_ServiceSectionChars = 0;
+static ULONG g_ServiceRaw0 = 0;
+static ULONG g_ServiceRaw1 = 0;
+static ULONG g_ServiceRaw2 = 0;
+static ULONG g_ServiceRaw3 = 0;
+static ULONG_PTR g_ServiceTable = 0;
+static ULONG g_ServiceEntryRaw = 0;
+static ULONG_PTR g_ServiceCand1 = 0;
+static ULONG_PTR g_ServiceCand2 = 0;
+static ULONG g_ServiceCandFlags = 0;
+static ULONG g_ServiceScanLeaCount = 0;
+static ULONG_PTR g_ServiceScanLea1 = 0;
+static ULONG_PTR g_ServiceScanLea2 = 0;
+static ULONG g_ServiceScanLea1Flags = 0;
+static ULONG g_ServiceScanLea2Flags = 0;
+
+static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
+{
+    ULONG length = 0;
+    NTSTATUS status = ZwQuerySystemInformation(SystemModuleInformation, &length, 0, &length);
+    if (!length)
+        return FALSE;
+    PSYSTEM_MODULE_INFORMATION modules = (PSYSTEM_MODULE_INFORMATION)ExAllocatePoolWithTag(
+        NonPagedPool, length, 'AuxL');
+    if (!modules)
+        return FALSE;
+
+    BOOLEAN found = FALSE;
+    status = ZwQuerySystemInformation(SystemModuleInformation, modules, length, 0);
+    if (NT_SUCCESS(status) && modules->ulModuleCount > 0)
+    {
+        PSYSTEM_MODULE_INFORMATION_ENTRY entry = &modules->Modules[0];
+        if (entry->Base && entry->Size)
+        {
+            *Base = (ULONG_PTR)entry->Base;
+            *Size = entry->Size;
+            found = TRUE;
+        }
+    }
+    ExFreePoolWithTag(modules, 'AuxL');
+    return found;
+}
+
+static BOOLEAN AuxIsWritableImageAddress(ULONG_PTR NtBase, ULONG NtSize, ULONG_PTR Address)
+{
+    if (Address < NtBase || Address >= NtBase + NtSize)
+        return FALSE;
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)NtBase;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return FALSE;
+    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(NtBase + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return FALSE;
+    PIMAGE_SECTION_HEADER sections = IMAGE_FIRST_SECTION(nt);
+    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        ULONG_PTR sectionStart = NtBase + sections[i].VirtualAddress;
+        ULONG_PTR sectionEnd = sectionStart + sections[i].Misc.VirtualSize;
+        if (Address >= sectionStart && Address < sectionEnd)
+            return (sections[i].Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+    }
+    return FALSE;
+}
+
+static BOOLEAN AuxIsExecutableImageAddress(ULONG_PTR NtBase, ULONG NtSize, ULONG_PTR Address)
+{
+    if (Address < NtBase || Address >= NtBase + NtSize)
+        return FALSE;
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)NtBase;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return FALSE;
+    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(NtBase + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return FALSE;
+    PIMAGE_SECTION_HEADER sections = IMAGE_FIRST_SECTION(nt);
+    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        ULONG_PTR sectionStart = NtBase + sections[i].VirtualAddress;
+        ULONG_PTR sectionEnd = sectionStart + sections[i].Misc.VirtualSize;
+        if (Address >= sectionStart && Address < sectionEnd)
+            return (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+    }
+    return FALSE;
+}
+
+/* PsActiveProcessHead is a doubly-linked LIST_ENTRY. Push-lock values are
+ * either small counts or wait-block pointers carrying state in the low bits.
+ * Reject self-consistent LIST_ENTRY heads so a busy lock cannot be mistaken
+ * for the process list head and vice versa. */
+static BOOLEAN AuxLooksLikeListHead(PVOID Target)
+{
+    BOOLEAN result = TRUE;
+    __try
+    {
+        PLIST_ENTRY entry = (PLIST_ENTRY)Target;
+        ULONG_PTR flink = (ULONG_PTR)entry->Flink;
+        if ((flink >> 48) != 0xFFFF || (flink & 0x7) != 0)
+        {
+            result = FALSE;
+        }
+        else
+        {
+            result = (((PLIST_ENTRY)flink)->Blink == entry);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = TRUE;
+    }
+    return result;
+}
+
+/* On builds where PsGetNextProcess is not exported, the NtGetNextProcess export
+ * is a kernel syscall thunk whose service index indexes KiServiceTable. Resolve
+ * that service function and scan it for the push lock passed to the acquire API. */
+static PVOID AuxScanLockInFunction(PUCHAR fn, ULONG_PTR ntBase, ULONG ntSize, ULONG* outLeaCount)
+{
+    PVOID lastLea = NULL;
+    PVOID firstCandidate = NULL;
+    ULONG count = 0;
+    ULONG_PTR firstCall = 0;
+    ULONG_PTR secondCall = 0;
+    PUCHAR scan = fn;
+    ULONG scanLen = 1024;
+    for (ULONG pass = 0; pass < 2; pass++)
+    {
+        for (ULONG offset = 0; offset < scanLen;)
+        {
+            hde64s ins;
+            if (!hde64_disasm(scan + offset, &ins) || ins.len == 0)
+                break;
+            if (ins.opcode == 0x8D && ins.modrm_mod == 0 && ins.modrm_rm == 5 && (ins.flags & F_DISP32))
+            {
+                PVOID target = (PVOID)(scan + offset + ins.len + (LONG)ins.disp.disp32);
+                ULONG_PTR address = (ULONG_PTR)target;
+                if (AuxIsWritableImageAddress(ntBase, ntSize, address) && (address & 7) == 0)
+                {
+                    ULONG flags = 0;
+                    if (address >= ntBase && address < ntBase + ntSize) flags |= 1;
+                    if (AuxIsWritableImageAddress(ntBase, ntSize, address)) flags |= 2;
+                    if ((address & 7) == 0) flags |= 4;
+                    if (count == 0) { g_ServiceScanLea1 = address; g_ServiceScanLea1Flags = flags; }
+                    else if (count == 1) { g_ServiceScanLea2 = address; g_ServiceScanLea2Flags = flags; }
+                    count++;
+                    lastLea = target;
+                    if (!firstCandidate && !AuxLooksLikeListHead(target))
+                        firstCandidate = target;
+                }
+            }
+            else if ((ins.opcode == 0xE8 || ins.opcode == 0xE9) && (ins.flags & F_RELATIVE))
+            {
+                ULONG_PTR target = (ULONG_PTR)(scan + offset + ins.len + (LONG)ins.imm.imm32);
+                if (AuxIsExecutableImageAddress(ntBase, ntSize, target))
+                {
+                    if (!firstCall) firstCall = target;
+                    else if (!secondCall && target != firstCall) secondCall = target;
+                    if (pass == 0 && ins.opcode == 0xE8 && lastLea &&
+                        (target == (ULONG_PTR)g_AcquirePushLockExclusive ||
+                         target == (ULONG_PTR)g_AcquirePushLockShared ||
+                         target == (ULONG_PTR)g_ReleasePushLockExclusive ||
+                         target == (ULONG_PTR)g_ReleasePushLockShared))
+                    {
+                        g_ServiceFnCall1 = firstCall;
+                        g_ServiceFnCall2 = secondCall;
+                        *outLeaCount = count;
+                        return lastLea;
+                    }
+                }
+            }
+            offset += ins.len;
+        }
+        if (firstCandidate || !firstCall || firstCall == (ULONG_PTR)fn)
+            break;
+        /* Follow the first direct branch/call target (syscall service entries
+         * may be jump/call stubs on recent Server builds). */
+        scan = (PUCHAR)firstCall;
+        scanLen = 512;
+    }
+    g_ServiceFnCall1 = firstCall;
+    g_ServiceFnCall2 = secondCall;
+    *outLeaCount = count;
+    return firstCandidate;
+}
+/* Locate KiServiceTable without relying on KeServiceDescriptorTable export:
+ * scan read-only image sections for a table whose consecutive 32-bit entries
+ * resolve to executable kernel addresses under the Win10+ relative-offset
+ * encodings. Formula 1: table + (LONG)raw; formula 2: table + (LONG)(raw>>4);
+ * formula 3: table + (LONG)(raw & ~0xF). */
+static PVOID AuxFindServiceTableFunction(ULONG_PTR ntBase, ULONG ntSize, ULONG Index)
+{
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)ntBase;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return NULL;
+    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(ntBase + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return NULL;
+    PIMAGE_SECTION_HEADER sections = IMAGE_FIRST_SECTION(nt);
+    static const ULONG probeIndices[12] = {0, 1, 2, 3, 4, 5, 6, 7, 0x10, 0x20, 0xFC, 0xFD};
+    for (USHORT si = 0; si < nt->FileHeader.NumberOfSections; si++)
+    {
+        if (!(sections[si].Characteristics & IMAGE_SCN_MEM_READ))
+            continue;
+        if (sections[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)
+            continue;
+        ULONG_PTR base = ntBase + sections[si].VirtualAddress;
+        ULONG size = sections[si].Misc.VirtualSize;
+        if (size < 0x1000)
+            continue;
+        for (ULONG off = 0; off + 0x400 < size; off += 4)
+        {
+            PULONG table = (PULONG)(base + off);
+            ULONG raw = table[Index];
+            ULONG_PTR c1 = (ULONG_PTR)table + (LONG)raw;
+            ULONG_PTR c2 = (ULONG_PTR)table + (LONG)(raw >> 4);
+            ULONG_PTR c3 = (ULONG_PTR)table + (LONG)(raw & ~0xFU);
+            ULONG formula = 0;
+            for (ULONG f = 1; f <= 3; f++)
+            {
+                ULONG_PTR c = f == 1 ? c1 : (f == 2 ? c2 : c3);
+                if (!AuxIsExecutableImageAddress(ntBase, ntSize, c))
+                    continue;
+                BOOLEAN allValid = TRUE;
+                for (ULONG k = 0; k < 12; k++)
+                {
+                    ULONG r = table[probeIndices[k]];
+                    ULONG_PTR t = f == 1 ? (ULONG_PTR)table + (LONG)r :
+                                  (f == 2 ? (ULONG_PTR)table + (LONG)(r >> 4) :
+                                            (ULONG_PTR)table + (LONG)(r & ~0xFU));
+                    if (!AuxIsExecutableImageAddress(ntBase, ntSize, t)) { allValid = FALSE; break; }
+                }
+                if (allValid) { formula = f; break; }
+            }
+            if (formula)
+            {
+                g_ServiceTable = (ULONG_PTR)table;
+                g_ServiceEntryRaw = raw;
+                g_ServiceCand1 = c1;
+                g_ServiceCand2 = c2;
+                g_ServiceCand3 = c3;
+                g_ServiceCandFlags = 0x10 + formula;
+                g_ServiceSectionRva = sections[si].VirtualAddress;
+                g_ServiceSectionChars = sections[si].Characteristics;
+                g_ServiceRaw0 = table[0];
+                g_ServiceRaw1 = table[1];
+                g_ServiceRaw2 = table[2];
+                g_ServiceRaw3 = table[3];
+                return (PVOID)(formula == 1 ? c1 : (formula == 2 ? c2 : c3));
+            }
+        }
+    }
+    return NULL;
+}
+
+static PVOID AuxResolveLockViaServiceTable(ULONG_PTR ntBase, ULONG ntSize, PVOID* outShared)
+{
+    UNICODE_STRING name;
+    PVOID fn = AuxFindServiceTableFunction(ntBase, ntSize, 0xFC);
+    if (!fn)
+    {
+        /* Fall back to an exported descriptor if a build provides one. */
+        RtlInitUnicodeString(&name, L"KeServiceDescriptorTable");
+        PUCHAR desc = (PUCHAR)MmGetSystemRoutineAddress(&name);
+        if (desc)
+        {
+            ULONG_PTR table = *(PULONG_PTR)desc;
+            if (table)
+            {
+                ULONG raw = ((PULONG)table)[0xFC];
+                g_ServiceTable = table;
+                g_ServiceEntryRaw = raw;
+                g_ServiceCand1 = table + (LONG)raw;
+                g_ServiceCand2 = table + (LONG)(raw >> 4);
+                if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand1)) { fn = (PVOID)g_ServiceCand1; g_ServiceCandFlags = 1; }
+                else if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand2)) { fn = (PVOID)g_ServiceCand2; g_ServiceCandFlags = 2; }
+            }
+        }
+    }
+    if (!fn)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] Service table candidate invalid raw=%X c1=%p c2=%p\n",
+                   g_ServiceEntryRaw, (PVOID)g_ServiceCand1, (PVOID)g_ServiceCand2);
+        return NULL;
+    }
+    for (ULONG i = 0; i < 8; i++)
+        g_ServiceFnBytes[i] = *(volatile ULONGLONG*)((PUCHAR)fn + i * 8);
+    RtlInitUnicodeString(&name, L"ExAcquirePushLockSharedEx");
+    g_AcquirePushLockShared = (AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&name);
+    RtlInitUnicodeString(&name, L"ExReleasePushLockSharedEx");
+    g_ReleasePushLockShared = (AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&name);
+    ULONG leaCount = 0;
+    PVOID lock = AuxScanLockInFunction((PUCHAR)fn, ntBase, ntSize, &leaCount);
+    g_ServiceScanLeaCount = leaCount;
+    DbgPrintEx(0, 0, "[Auxiliary] Service fn=%p flags=%lu lock=%p leas=%lu\n",
+               fn, g_ServiceCandFlags, lock, leaCount);
+    (void)outShared;
+    return lock;
+}
+
+/* PspActiveProcessLock is not exported, but PsGetNextProcess uses it around
+ * every ActiveProcessLinks traversal. Resolve the lock address from the
+ * function's RIP-relative LEA operands in writable kernel data instead of
+ * hard-coding a kernel offset. */
+static PVOID AuxFindPspActiveProcessLock(void)
+{
+    ULONG_PTR ntBase = 0;
+    ULONG ntSize = 0;
+    if (!AuxGetNtoskrnlRange(&ntBase, &ntSize))
+        return NULL;
+    g_NtBase = ntBase;
+    g_NtSize = ntSize;
+
+    g_ResolveStage = 1;
+    UNICODE_STRING routineName;
+    RtlInitUnicodeString(&routineName, L"PsGetNextProcess");
+    PUCHAR fn = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
+    g_PsNextProcessAddress = (ULONG_PTR)fn;
+    if (!fn)
+    {
+        g_ResolveStage = 2;
+        RtlInitUnicodeString(&routineName, L"PsGetNextProcessEx");
+        g_PsNextProcessExAddress = (ULONG_PTR)MmGetSystemRoutineAddress(&routineName);
+        RtlInitUnicodeString(&routineName, L"PsGetNextProcessThread");
+        g_PsNextProcessThreadAddress = (ULONG_PTR)MmGetSystemRoutineAddress(&routineName);
+        /* Server 2022 does not export PsGetNextProcess; inspect the exported
+         * NtGetNextProcess/ZwGetNextProcess wrapper for lock references/calls. */
+        RtlInitUnicodeString(&routineName, L"NtGetNextProcess");
+        PUCHAR ntNext = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
+        if (!ntNext)
+        {
+            RtlInitUnicodeString(&routineName, L"ZwGetNextProcess");
+            ntNext = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
+        }
+        g_NtNextProcessAddress = (ULONG_PTR)ntNext;
+        if (ntNext)
+        {
+            for (ULONG i = 0; i < 16; i++)
+                g_NtNextBytes[i] = *(volatile ULONGLONG*)(ntNext + i * 8);
+            for (ULONG offset = 0; offset < 256;)
+            {
+                hde64s ins;
+                if (!hde64_disasm(ntNext + offset, &ins) || ins.len == 0)
+                    break;
+                if (ins.opcode == 0x8D && ins.modrm_mod == 0 && ins.modrm_rm == 5 &&
+                    (ins.flags & F_DISP32))
+                {
+                    ULONG_PTR target = (ULONG_PTR)(ntNext + offset + ins.len + (LONG)ins.disp.disp32);
+                    if (g_NtNextLeaCount < 8)
+                    {
+                        ULONG flags = 0;
+                        if (target >= ntBase && target < ntBase + ntSize) flags |= 1;
+                        if (AuxIsWritableImageAddress(ntBase, ntSize, target)) flags |= 2;
+                        if ((target & 7) == 0) flags |= 4;
+                        g_NtNextLea[g_NtNextLeaCount] = target;
+                        g_NtNextLeaFlags[g_NtNextLeaCount] = flags;
+                        g_NtNextLeaCount++;
+                    }
+                }
+                else if (ins.opcode == 0xE8 && (ins.flags & F_RELATIVE))
+                {
+                    ULONG_PTR target = (ULONG_PTR)(ntNext + offset + ins.len + (LONG)ins.imm.imm32);
+                    if (g_NtNextCallCount < 8)
+                        g_NtNextCalls[g_NtNextCallCount++] = target;
+                }
+                offset += ins.len;
+            }
+        }
+        PVOID serviceLock = AuxResolveLockViaServiceTable(ntBase, ntSize, NULL);
+        if (serviceLock)
+        {
+            g_ResolveStage = 4;
+            g_LockValueAtInit = *(volatile ULONGLONG*)serviceLock;
+            return serviceLock;
+        }
+        return NULL;
+    }
+    g_ResolveStage = 3;
+    for (ULONG i = 0; i < 8; i++)
+        g_FunctionBytes[i] = *(volatile ULONGLONG*)(fn + i * 8);
+
+    PVOID candidate = NULL;
+    for (ULONG offset = 0; offset < 192;)
+    {
+        hde64s instruction;
+        if (!hde64_disasm(fn + offset, &instruction) || instruction.len == 0)
+            break;
+        if (instruction.opcode == 0x8D &&
+            instruction.modrm_mod == 0 && instruction.modrm_rm == 5 &&
+            (instruction.flags & F_DISP32))
+        {
+            PVOID target = (PVOID)((PUCHAR)fn + offset + instruction.len +
+                                   (LONG)instruction.disp.disp32);
+            ULONG_PTR address = (ULONG_PTR)target;
+            ULONG flags = 0;
+            if (address >= ntBase && address < ntBase + ntSize) flags |= 1;
+            if (AuxIsWritableImageAddress(ntBase, ntSize, address)) flags |= 2;
+            if ((address & (sizeof(ULONG_PTR) - 1)) == 0) flags |= 4;
+            if (g_RawLeaCount == 0) { g_RawLea1 = address; g_RawLea1Flags = flags; }
+            else if (g_RawLeaCount == 1) { g_RawLea2 = address; g_RawLea2Flags = flags; }
+            g_RawLeaCount++;
+            if (AuxIsWritableImageAddress(ntBase, ntSize, address) &&
+                (address & (sizeof(ULONG_PTR) - 1)) == 0)
+            {
+                if (g_LockCandidateCount == 0)
+                    g_LockCandidate1 = address;
+                else if (g_LockCandidateCount == 1)
+                    g_LockCandidate2 = address;
+                g_LockCandidateCount++;
+
+                if (!AuxLooksLikeListHead(target))
+                {
+                    if (!candidate)
+                    {
+                        candidate = target;
+                        g_LockValueAtInit = *(volatile ULONGLONG*)target;
+                    }
+                    else if (candidate == target)
+                    {
+                        /* Same lock referenced by acquire and release paths. */
+                    }
+                }
+            }
+        }
+        offset += instruction.len;
+    }
+    if (!candidate)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] PspActiveProcessLock resolution failed (candidates=%lu c1=%p c2=%p)\n",
+                   g_LockCandidateCount, (PVOID)g_LockCandidate1, (PVOID)g_LockCandidate2);
+        return NULL;
+    }
+    return candidate;
+}
+
+static BOOLEAN AuxInitActiveProcessLock(VOID)
+{
+    UNICODE_STRING acquireName = RTL_CONSTANT_STRING(L"ExAcquirePushLockExclusiveEx");
+    UNICODE_STRING releaseName = RTL_CONSTANT_STRING(L"ExReleasePushLockExclusiveEx");
+    g_AcquirePushLockExclusive =
+        (AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&acquireName);
+    g_ReleasePushLockExclusive =
+        (AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&releaseName);
+    if (!g_AcquirePushLockExclusive || !g_ReleasePushLockExclusive)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] Push-lock APIs unavailable\n");
+        return FALSE;
+    }
+    g_PspActiveProcessLock = AuxFindPspActiveProcessLock();
+    RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook");
+    if (g_PspActiveProcessLock)
+    {
+        ULONGLONG lockAddress = (ULONGLONG)g_PspActiveProcessLock;
+        ULONGLONG lockValue = *(volatile ULONGLONG*)g_PspActiveProcessLock;
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockAddress", REG_QWORD, &lockAddress, sizeof(lockAddress));
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockValue", REG_QWORD, &lockValue, sizeof(lockValue));
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockCandidate1", REG_QWORD, &g_LockCandidate1, sizeof(g_LockCandidate1));
+        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+            L"AuxLockCandidate2", REG_QWORD, &g_LockCandidate2, sizeof(g_LockCandidate2));
+        DbgPrintEx(0, 0, "[Auxiliary] Resolved PspActiveProcessLock=%p value=0x%llX candidates=%lu c1=%p c2=%p\n",
+                   g_PspActiveProcessLock, lockValue, g_LockCandidateCount,
+                   (PVOID)g_LockCandidate1, (PVOID)g_LockCandidate2);
+        return TRUE;
+    }
+    DbgPrintEx(0, 0, "[Auxiliary] PspActiveProcessLock resolution failed\n");
+    return FALSE;
+}
+
+static BOOLEAN AuxLockActiveProcessList(VOID)
+{
+    if (!g_PspActiveProcessLock || !g_AcquirePushLockExclusive)
+        return FALSE;
+    KeEnterCriticalRegion();
+    g_AcquirePushLockExclusive(g_PspActiveProcessLock, 0);
+    return TRUE;
+}
+
+static VOID AuxUnlockActiveProcessList(BOOLEAN Locked)
+{
+    if (!Locked)
+        return;
+    g_ReleasePushLockExclusive(g_PspActiveProcessLock, 0);
+    KeLeaveCriticalRegion();
+}
+
 /* Signer -> SE_SIGNING_LEVEL tables (PPLcontrol Utils.cpp). */
 static UCHAR AuxGetSignatureLevel(UCHAR SignerType)
 {
@@ -245,7 +848,7 @@ static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
     UCHAR signerType = (protectionLevel >> 4) & 0xF;
     UCHAR signatureLevel;
     UCHAR sectionSignatureLevel;
-    if (protectionLevel == PROTECTION_LEVEL_NONE)
+    if (protectionLevel == AUX_PROTECTION_LEVEL_NONE)
     {
         signatureLevel = SE_SIGNING_LEVEL_UNCHECKED;
         sectionSignatureLevel = SE_SIGNING_LEVEL_UNCHECKED;
@@ -261,7 +864,13 @@ static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
     PEPROCESS pEProcess = NULL;
     NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
     if (!NT_SUCCESS(status))
-        return status;
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] SetProcessProtection: PID=%p level=0x%02X lookup failed 0x%X\n",
+                   pid, protectionLevel, status);
+        /* Issue #14: distinguish a PID lookup failure from an invalid signer
+         * parameter through the Win32 error visible to runtime probes. */
+        return status == STATUS_INVALID_PARAMETER ? STATUS_NOT_FOUND : status;
+    }
 
     PUCHAR pProc = (PUCHAR)pEProcess;
     pProc[g_OffsetProtection]     = protectionLevel;       /* Protection */
@@ -286,153 +895,400 @@ static NTSTATUS AuxSetProcessProtection(HANDLE pid, UCHAR protectionLevel)
 
 static LONG g_OffsetActiveProcessLinks = -1; /* resolved from PsGetProcessId */
 
-/* 保存被隐藏进程的原始链表指针，用于恢复 */
-static LIST_ENTRY g_HiddenProcessLinks;
-static HANDLE g_HiddenPid = NULL;
-static bool g_bProcessHidden = false;
+typedef struct _AUX_HIDDEN_PROCESS
+{
+    struct _AUX_HIDDEN_PROCESS* Next;
+    PEPROCESS Process;             /* referenced until the record is removed */
+    HANDLE Pid;
+    LIST_ENTRY SavedLinks;
+    BOOLEAN Hidden;
+} AUX_HIDDEN_PROCESS, *PAUX_HIDDEN_PROCESS;
+
+static ERESOURCE g_HiddenProcessesResource;
+static PAUX_HIDDEN_PROCESS g_HiddenProcesses = NULL;
+static BOOLEAN g_HiddenProcessesInitialized = FALSE;
+static volatile BOOLEAN g_HidingShuttingDown = FALSE;
+
+static VOID AuxLockHiddenProcesses(VOID)
+{
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&g_HiddenProcessesResource, TRUE);
+}
+
+static VOID AuxUnlockHiddenProcesses(VOID)
+{
+    ExReleaseResourceLite(&g_HiddenProcessesResource);
+    KeLeaveCriticalRegion();
+}
+
+/* Process-exit notification keeps every saved neighbor live and visible.
+ * Restore uses only validated records protected by g_HiddenProcessesResource. */
+static VOID AuxRestoreHiddenRecordLocked(PAUX_HIDDEN_PROCESS Record)
+{
+    PLIST_ENTRY List;
+    if (!Record->Hidden)
+        return;
+
+    PLIST_ENTRY Previous = Record->SavedLinks.Blink;
+    List = (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
+
+    /* Use the anchor's current successor so processes created while the
+     * target was hidden remain linked. SavedLinks.Flink is diagnostic only. */
+    List->Blink = Previous;
+    List->Flink = Previous->Flink;
+    Previous->Flink->Blink = List;
+    Previous->Flink = List;
+    Record->Hidden = FALSE;
+}
+
+static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
+{
+    PLIST_ENTRY ExitingLinks;
+    PAUX_HIDDEN_PROCESS Record;
+    PAUX_HIDDEN_PROCESS ExitingRecord = NULL;
+    PAUX_HIDDEN_PROCESS* Link;
+    PEPROCESS ExitingProcess = NULL;
+    BOOLEAN listLocked = FALSE;
+    UNREFERENCED_PARAMETER(ParentId);
+
+    if (Create || !g_HiddenProcessesInitialized || g_OffsetActiveProcessLinks < 0)
+        return;
+
+    AuxLockHiddenProcesses();
+    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+    {
+        if (Record->Pid == ProcessId)
+        {
+            ExitingRecord = Record;
+            ExitingProcess = Record->Process;
+            break;
+        }
+    }
+    if (g_HiddenProcesses && g_PspActiveProcessLock)
+    {
+        /* Do not call PsLookupProcessByProcessId from the process-exit
+         * notification: that can deadlock against the process teardown path.
+         * The kernel invokes this callback in the exiting process context. */
+        if (!ExitingProcess)
+        {
+            ExitingProcess = IoGetCurrentProcess();
+            if (PsGetProcessId(ExitingProcess) != ProcessId)
+                ExitingProcess = NULL;
+        }
+        listLocked = AuxLockActiveProcessList();
+        if (listLocked)
+        {
+            /* Restore an exiting target before the kernel dismantles its list entry. */
+            if (ExitingRecord && ExitingRecord->Hidden)
+                AuxRestoreHiddenRecordLocked(ExitingRecord);
+
+            /* Saved neighbors must remain visible, live list nodes. Redirect records
+             * around this exiting node before the kernel removes it. */
+            if (ExitingProcess)
+            {
+                ExitingLinks = (PLIST_ENTRY)((PUCHAR)ExitingProcess + g_OffsetActiveProcessLinks);
+                for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+                {
+                    if (!Record->Hidden || Record->Pid == ProcessId)
+                        continue;
+                    PLIST_ENTRY HiddenLinks =
+                        (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
+                    if (Record->SavedLinks.Blink == ExitingLinks)
+                        Record->SavedLinks.Blink = ExitingLinks->Blink;
+                    if (HiddenLinks->Flink == ExitingLinks)
+                        HiddenLinks->Flink = ExitingLinks->Flink;
+                    if (HiddenLinks->Blink == ExitingLinks)
+                        HiddenLinks->Blink = ExitingLinks->Blink;
+                }
+            }
+            AuxUnlockActiveProcessList(listLocked);
+        }
+    }
+
+    Link = &g_HiddenProcesses;
+    while (*Link)
+    {
+        if ((*Link)->Pid == ProcessId)
+        {
+            ExitingRecord = *Link;
+            *Link = ExitingRecord->Next;
+            break;
+        }
+        Link = &(*Link)->Next;
+    }
+    AuxUnlockHiddenProcesses();
+
+    if (ExitingRecord)
+    {
+        ObDereferenceObject(ExitingRecord->Process);
+        ExFreePoolWithTag(ExitingRecord, 'AuxH');
+    }
+}
 
 static NTSTATUS AuxHideProcess(HANDLE pid)
 {
-    if (g_bProcessHidden)
-        return STATUS_SUCCESS;
+    PAUX_HIDDEN_PROCESS Record;
+    PAUX_HIDDEN_PROCESS NewRecord = NULL;
+    PEPROCESS Process = NULL;
+    PLIST_ENTRY List;
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN listLocked = FALSE;
 
+    if (!pid || !g_HiddenProcessesInitialized)
+        return STATUS_INVALID_PARAMETER;
+    if (g_HidingShuttingDown)
+        return STATUS_DEVICE_NOT_READY;
+    if (!g_PspActiveProcessLock)
+        return STATUS_NOT_SUPPORTED;
     if (g_OffsetActiveProcessLinks < 0)
         g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
     if (g_OffsetActiveProcessLinks < 0)
-    {
-        DbgPrintEx(0, 0, "[Auxiliary] HideProcess: cannot resolve ActiveProcessLinks offset\n");
         return STATUS_NOT_SUPPORTED;
+
+    AuxLockHiddenProcesses();
+    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+    {
+        if (Record->Pid == pid)
+            break;
+    }
+    if (Record && Record->Hidden)
+        goto Exit;
+
+    if (!Record)
+    {
+        status = PsLookupProcessByProcessId(pid, &Process);
+        if (!NT_SUCCESS(status))
+            goto Exit;
+        NewRecord = (PAUX_HIDDEN_PROCESS)ExAllocatePoolWithTag(
+            NonPagedPool, sizeof(*NewRecord), 'AuxH');
+        if (!NewRecord)
+        {
+            ObDereferenceObject(Process);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto Exit;
+        }
+        RtlZeroMemory(NewRecord, sizeof(*NewRecord));
+        NewRecord->Process = Process;
+        NewRecord->Pid = pid;
+        Record = NewRecord;
     }
 
-    PEPROCESS pEProcess = NULL;
-    NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
-    if (!NT_SUCCESS(status))
-        return status;
+    listLocked = AuxLockActiveProcessList();
+    if (!listLocked)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto Exit;
+    }
 
-    PUCHAR pProc = (PUCHAR)pEProcess;
-    PLIST_ENTRY pList = (PLIST_ENTRY)(pProc + g_OffsetActiveProcessLinks);
+    List = (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
+    if (!List->Flink || !List->Blink || List->Flink == List || List->Blink == List ||
+        List->Flink->Blink != List || List->Blink->Flink != List)
+    {
+        status = STATUS_PROCESS_IS_TERMINATING;
+        goto Exit;
+    }
 
-    /* 保存原始前后指针 */
-    g_HiddenProcessLinks.Flink = pList->Flink;
-    g_HiddenProcessLinks.Blink = pList->Blink;
-    g_HiddenPid = pid;
+    /* Existing records must not retain a neighbor that is about to become
+     * hidden. Redirect them to this target's currently visible neighbors. */
+    for (PAUX_HIDDEN_PROCESS Existing = g_HiddenProcesses; Existing; Existing = Existing->Next)
+    {
+        if (!Existing->Hidden || Existing == Record)
+            continue;
+        PLIST_ENTRY ExistingLinks =
+            (PLIST_ENTRY)((PUCHAR)Existing->Process + g_OffsetActiveProcessLinks);
+        if (Existing->SavedLinks.Blink == List)
+            Existing->SavedLinks.Blink = List->Blink;
+        if (ExistingLinks->Flink == List)
+            ExistingLinks->Flink = List->Flink;
+        if (ExistingLinks->Blink == List)
+            ExistingLinks->Blink = List->Blink;
+    }
 
-    /* 从链表摘除：前一个的Flink指向后一个，后一个的Blink指向前一个 */
-    pList->Blink->Flink = pList->Flink;
-    pList->Flink->Blink = pList->Blink;
+    Record->SavedLinks.Flink = List->Flink;
+    Record->SavedLinks.Blink = List->Blink;
+    List->Blink->Flink = List->Flink;
+    List->Flink->Blink = List->Blink;
+    /* Keep the removed node's original links intact. An enumerator that
+     * already acquired this node must be able to advance past it; self-links
+     * would trap that enumerator on this process forever. */
+    Record->Hidden = TRUE;
+    if (NewRecord)
+    {
+        NewRecord->Next = g_HiddenProcesses;
+        g_HiddenProcesses = NewRecord;
+        NewRecord = NULL;
+    }
 
-    /* 自引用，防止被误遍历 */
-    pList->Flink = pList;
-    pList->Blink = pList;
-
-    g_bProcessHidden = true;
-    ObDereferenceObject(pEProcess);
-    DbgPrintEx(0, 0, "[Auxiliary] HideProcess PID=%p at offset=%ld\n", pid, g_OffsetActiveProcessLinks);
-    return STATUS_SUCCESS;
+Exit:
+    AuxUnlockActiveProcessList(listLocked);
+    AuxUnlockHiddenProcesses();
+    if (NewRecord)
+    {
+        ObDereferenceObject(NewRecord->Process);
+        ExFreePoolWithTag(NewRecord, 'AuxH');
+    }
+    return status;
 }
 
 static NTSTATUS AuxUnhideProcess(HANDLE pid)
 {
-    if (!g_bProcessHidden || g_HiddenPid != pid)
-        return STATUS_SUCCESS;
+    PAUX_HIDDEN_PROCESS* Link;
+    PAUX_HIDDEN_PROCESS Removed = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN listLocked = FALSE;
 
-    if (g_OffsetActiveProcessLinks < 0)
-        g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
-    if (g_OffsetActiveProcessLinks < 0)
-        return STATUS_NOT_SUPPORTED;
+    if (!pid || !g_HiddenProcessesInitialized)
+        return STATUS_INVALID_PARAMETER;
+    if (g_HidingShuttingDown)
+        return STATUS_DEVICE_NOT_READY;
 
-    PEPROCESS pEProcess = NULL;
-    NTSTATUS status = PsLookupProcessByProcessId(pid, &pEProcess);
-    if (!NT_SUCCESS(status))
-        return status;
+    AuxLockHiddenProcesses();
+    Link = &g_HiddenProcesses;
+    while (*Link)
+    {
+        if ((*Link)->Pid == pid)
+        {
+            Removed = *Link;
+            if (Removed->Hidden)
+            {
+                listLocked = AuxLockActiveProcessList();
+                if (!listLocked)
+                {
+                    Removed = NULL;
+                    status = STATUS_UNSUCCESSFUL;
+                    break;
+                }
+                AuxRestoreHiddenRecordLocked(Removed);
+                AuxUnlockActiveProcessList(listLocked);
+            }
+            *Link = Removed->Next;
+            break;
+        }
+        Link = &(*Link)->Next;
+    }
+    AuxUnlockHiddenProcesses();
 
-    PUCHAR pProc = (PUCHAR)pEProcess;
-    PLIST_ENTRY pList = (PLIST_ENTRY)(pProc + g_OffsetActiveProcessLinks);
-
-    /* 恢复到原始位置 */
-    pList->Flink = g_HiddenProcessLinks.Flink;
-    pList->Blink = g_HiddenProcessLinks.Blink;
-    g_HiddenProcessLinks.Flink->Blink = pList;
-    g_HiddenProcessLinks.Blink->Flink = pList;
-
-    g_bProcessHidden = false;
-    g_HiddenPid = NULL;
-    ObDereferenceObject(pEProcess);
-    DbgPrintEx(0, 0, "[Auxiliary] UnhideProcess PID=%p\n", pid);
-    return STATUS_SUCCESS;
+    if (Removed)
+    {
+        ObDereferenceObject(Removed->Process);
+        ExFreePoolWithTag(Removed, 'AuxH');
+    }
+    return status; /* idempotent, including an already-exited target */
 }
+
+static VOID AuxShutdownProcessHiding(VOID)
+{
+    PAUX_HIDDEN_PROCESS Records;
+    PAUX_HIDDEN_PROCESS Record;
+    BOOLEAN listLocked = FALSE;
+    if (!g_HiddenProcessesInitialized)
+        return;
+
+    g_HidingShuttingDown = TRUE;
+    AuxLockHiddenProcesses();
+    if (g_HiddenProcesses)
+    {
+        listLocked = AuxLockActiveProcessList();
+        if (listLocked)
+        {
+            for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+                AuxRestoreHiddenRecordLocked(Record);
+            AuxUnlockActiveProcessList(listLocked);
+        }
+    }
+    Records = g_HiddenProcesses;
+    g_HiddenProcesses = NULL;
+    AuxUnlockHiddenProcesses();
+
+    PsSetCreateProcessNotifyRoutine(AuxProcessNotify, TRUE);
+    while (Records)
+    {
+        Record = Records;
+        Records = Records->Next;
+        ObDereferenceObject(Record->Process);
+        ExFreePoolWithTag(Record, 'AuxH');
+    }
+    ExDeleteResourceLite(&g_HiddenProcessesResource);
+    g_HiddenProcessesInitialized = FALSE;
+}
+
+static bool AuxUnloadNameMatchesOwnDriver(PUNICODE_STRING DriverServiceName)
+{
+    USHORT len = 0;
+    PWCHAR userBuf = NULL;
+    PWCHAR safeBuf = NULL;
+    bool matched = false;
+
+    if (!DriverServiceName)
+        return false;
+
+    __try
+    {
+        ProbeForRead(DriverServiceName, sizeof(UNICODE_STRING), 1);
+        len = DriverServiceName->Length;
+        userBuf = DriverServiceName->Buffer;
+        if (userBuf && len > 0)
+            ProbeForRead(userBuf, len, 1);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        len = 0;
+        userBuf = NULL;
+    }
+
+    if (userBuf && len > 0)
+    {
+        safeBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, len + sizeof(WCHAR), 'AuxU');
+        if (safeBuf)
+        {
+            RtlZeroMemory(safeBuf, len + sizeof(WCHAR));
+            __try
+            {
+                RtlCopyMemory(safeBuf, userBuf, len);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                ExFreePoolWithTag(safeBuf, 'AuxU');
+                safeBuf = NULL;
+            }
+        }
+        if (safeBuf)
+        {
+            matched = AuxFindSubstring(safeBuf, L"Auxiliary") ||
+                      AuxFindSubstring(safeBuf, L"GlobalShutdownHook");
+            ExFreePoolWithTag(safeBuf, 'AuxU');
+        }
+    }
+    return matched;
+}
+
+static volatile LONG g_SelfUnloadDeferred = 0;
 
 static NTSTATUS NTAPI FakeNtUnloadDriver(PUNICODE_STRING DriverServiceName)
 {
-    /* quitting 状态下放行所有卸载（包括我们自己的驱动） */
+    bool ownDriver = AuxUnloadNameMatchesOwnDriver(DriverServiceName);
     if (g_Quitting)
     {
+        /* Calling NtUnloadDriver from inside the InfinityHook callback would
+         * run DriverUnload on this hook stack and then return into the unloaded
+         * image. Stop the hook and reject this attempt once; a retry from the
+         * caller then reaches the real NtUnloadDriver without interception. */
+        if (ownDriver &&
+            InterlockedCompareExchange(&g_SelfUnloadDeferred, 1, 0) == 0)
+        {
+            DbgPrintEx(0, 0, "[Auxiliary] Deferring self unload: stopping hook first\n");
+            KHook::Stop();
+            InterlockedIncrement(&g_BlockedCount);
+            return STATUS_RETRY;
+        }
         return ((NtUnloadDriver_t)g_OriginalNtUnloadDriver)(DriverServiceName);
     }
-    /* 只阻止卸载我们自己的两个驱动: Auxiliary.sys 和 GlobalShutdownHook.sys */
-    if (DriverServiceName)
+    if (ownDriver)
     {
-        USHORT len = 0;
-        PWCHAR userBuf = NULL;
-        PWCHAR safeBuf = NULL;
-        bool blocked = false;
-
-        /* BUG1修复: 用 __try/__except 安全访问用户态 UNICODE_STRING，避免 TOCTOU */
-        __try
-        {
-            ProbeForRead(DriverServiceName, sizeof(UNICODE_STRING), 1);
-            len = DriverServiceName->Length;
-            userBuf = DriverServiceName->Buffer;
-            if (userBuf && len > 0)
-            {
-                ProbeForRead(userBuf, len, 1);
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            len = 0;
-            userBuf = NULL;
-        }
-
-        if (userBuf && len > 0)
-        {
-            /* 复制到内核缓冲区 */
-            safeBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, len + sizeof(WCHAR), 'AuxU');
-            if (safeBuf)
-            {
-                RtlZeroMemory(safeBuf, len + sizeof(WCHAR));
-                __try
-                {
-                    RtlCopyMemory(safeBuf, userBuf, len);
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER)
-                {
-                    ExFreePoolWithTag(safeBuf, 'AuxU');
-                    safeBuf = NULL;
-                }
-            }
-
-            if (safeBuf)
-            {
-                /* BUG2修复: 使用自定义宽字符串查找，不依赖 CRT wcsstr */
-                if (AuxFindSubstring(safeBuf, L"Auxiliary") ||
-                    AuxFindSubstring(safeBuf, L"GlobalShutdownHook"))
-                {
-                    blocked = true;
-                    InterlockedIncrement(&g_BlockedCount);
-                    DbgPrintEx(0, 0, "[Auxiliary] Blocked NtUnloadDriver\n");
-                }
-                ExFreePoolWithTag(safeBuf, 'AuxU');
-            }
-        }
-
-        if (blocked)
-        {
-            return STATUS_ACCESS_DENIED;
-        }
+        InterlockedIncrement(&g_BlockedCount);
+        DbgPrintEx(0, 0, "[Auxiliary] Blocked NtUnloadDriver\n");
+        return STATUS_ACCESS_DENIED;
     }
-
-    /* 其他驱动正常卸载 */
     return ((NtUnloadDriver_t)g_OriginalNtUnloadDriver)(DriverServiceName);
 }
 
@@ -669,15 +1525,121 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
 
     case IOCTL_AUX_SET_QUITTING:
+    {
+        ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+        if (!AuxValidatePassword(Irp->AssociatedIrp.SystemBuffer, inLen)) {
+            DbgPrintEx(0, 0, "[Auxiliary] SET_QUITTING denied: password required\n");
+            status = STATUS_ACCESS_DENIED;
+            break;
+        }
         g_Quitting = true;
         DbgPrintEx(0, 0, "[Auxiliary] QUITTING state set - all blocks disabled\n");
         break;
+    }
 
     case IOCTL_AUX_ARM_SHUTDOWN:
+    {
+        ULONG inLen = irpSp->Parameters.DeviceIoControl.InputBufferLength;
+        if (!AuxValidatePassword(Irp->AssociatedIrp.SystemBuffer, inLen)) {
+            DbgPrintEx(0, 0, "[Auxiliary] ARM_SHUTDOWN denied: password required\n");
+            status = STATUS_ACCESS_DENIED;
+            break;
+        }
         g_ShutdownArmTime = KeQueryInterruptTime();
         InterlockedExchange(&g_ShutdownPassthrough, 2);
         DbgPrintEx(0, 0, "[Auxiliary] Shutdown passthrough armed (2 attempts, 10s window)\n");
         break;
+    }
+
+    case IOCTL_AUX_GET_UNLOAD_STAGE:
+    {
+        if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(ULONG))
+        {
+            *(PULONG)Irp->AssociatedIrp.SystemBuffer =
+                (ULONG)(g_UnloadStage * 100 + (LONG)KHook::GetStopStage());
+            info = sizeof(ULONG);
+        }
+        else
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
+
+    case IOCTL_AUX_GET_DKOM_DIAG:
+    {
+        if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(AUX_DKOM_DIAG))
+        {
+            AUX_DKOM_DIAG diag = {};
+            diag.LockAddress = (ULONGLONG)g_PspActiveProcessLock;
+            diag.LockValue = g_PspActiveProcessLock ?
+                *(volatile ULONGLONG*)g_PspActiveProcessLock : 0;
+            diag.Candidate1 = g_LockCandidate1;
+            diag.Candidate2 = g_LockCandidate2;
+            diag.CandidateCount = g_LockCandidateCount;
+            diag.LockReady = (g_PspActiveProcessLock && g_AcquirePushLockExclusive &&
+                              g_ReleasePushLockExclusive) ? 1 : 0;
+            if (g_OffsetActiveProcessLinks < 0)
+                g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
+            diag.LinksOffset = g_OffsetActiveProcessLinks;
+            diag.RawLeaCount = g_RawLeaCount;
+            diag.RawLea1Flags = g_RawLea1Flags;
+            diag.RawLea2Flags = g_RawLea2Flags;
+            diag.RawLea1 = g_RawLea1;
+            diag.RawLea2 = g_RawLea2;
+            diag.NtBase = g_NtBase;
+            diag.NtSize = g_NtSize;
+            for (ULONG i = 0; i < 8; i++)
+                diag.FunctionBytes[i] = g_FunctionBytes[i];
+            diag.PsNextProcessAddress = g_PsNextProcessAddress;
+            diag.PsNextProcessExAddress = g_PsNextProcessExAddress;
+            diag.PsNextProcessThreadAddress = g_PsNextProcessThreadAddress;
+            diag.AcquireAddress = (ULONG_PTR)g_AcquirePushLockExclusive;
+            diag.ReleaseAddress = (ULONG_PTR)g_ReleasePushLockExclusive;
+            diag.ResolveStage = g_ResolveStage;
+            diag.NtNextProcessAddress = g_NtNextProcessAddress;
+            diag.NtNextLeaCount = g_NtNextLeaCount;
+            diag.NtNextCallCount = g_NtNextCallCount;
+            for (ULONG i = 0; i < 8; i++)
+            {
+                diag.NtNextLea[i] = g_NtNextLea[i];
+                diag.NtNextLeaFlags[i] = g_NtNextLeaFlags[i];
+                diag.NtNextCalls[i] = g_NtNextCalls[i];
+            }
+            for (ULONG i = 0; i < 16; i++)
+                diag.NtNextBytes[i] = g_NtNextBytes[i];
+            diag.ServiceEntryRaw = g_ServiceEntryRaw;
+            diag.ServiceCandFlags = g_ServiceCandFlags;
+            diag.ServiceTable = g_ServiceTable;
+            diag.ServiceCand1 = g_ServiceCand1;
+            diag.ServiceCand2 = g_ServiceCand2;
+            diag.SharedAcquireAddress = (ULONG_PTR)g_AcquirePushLockShared;
+            diag.SharedReleaseAddress = (ULONG_PTR)g_ReleasePushLockShared;
+            diag.ServiceScanLeaCount = g_ServiceScanLeaCount;
+            diag.ServiceScanLea1 = g_ServiceScanLea1;
+            diag.ServiceScanLea2 = g_ServiceScanLea2;
+            diag.ServiceScanLea1Flags = g_ServiceScanLea1Flags;
+            diag.ServiceScanLea2Flags = g_ServiceScanLea2Flags;
+            for (ULONG i = 0; i < 8; i++)
+                diag.ServiceFnBytes[i] = g_ServiceFnBytes[i];
+            diag.ServiceFnCall1 = g_ServiceFnCall1;
+            diag.ServiceFnCall2 = g_ServiceFnCall2;
+            diag.ServiceCand3 = g_ServiceCand3;
+            diag.ServiceSectionRva = g_ServiceSectionRva;
+            diag.ServiceSectionChars = g_ServiceSectionChars;
+            diag.ServiceRaw0 = g_ServiceRaw0;
+            diag.ServiceRaw1 = g_ServiceRaw1;
+            diag.ServiceRaw2 = g_ServiceRaw2;
+            diag.ServiceRaw3 = g_ServiceRaw3;
+            *(PAUX_DKOM_DIAG)Irp->AssociatedIrp.SystemBuffer = diag;
+            info = sizeof(diag);
+        }
+        else
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+    }
 
     case IOCTL_AUX_SET_PROTECTION:
     {
@@ -751,21 +1713,23 @@ static NTSTATUS AuxCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
 VOID DriverUnload(PDRIVER_OBJECT driver)
 {
+    RecordUnloadStage(1);
     DbgPrintEx(0, 0, "[Auxiliary] Unloading Auxiliary.sys\n");
+
+    /* Restore hidden processes before unregistering their exit callback. */
+    AuxShutdownProcessHiding();
 
     /* 停止 InfinityHook */
     KHook::Stop();
+    RecordUnloadStage(2);
 
     /* 等待所有 CPU 退出 hook 回调，避免卸载后仍有 CPU 执行已释放的回调
      * GetCpuClock 恢复后，已进入回调的 CPU 可能仍在执行 InfinityCallback。
      * 等待 10s 确保所有并发实例退出。
      */
-    {
-        LARGE_INTEGER delay;
-        delay.QuadPart = -500 * 10000 * 20; /* 10s，确保所有 CPU 退出回调 */
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
-    DbgPrintEx(0, 0, "[Auxiliary] Waited 10s for all CPUs to exit hook callback\n");
+    /* KHook::Stop drains active callbacks without using a timer delay. */
+    RecordUnloadStage(3);
+    DbgPrintEx(0, 0, "[Auxiliary] Active hook callbacks drained\n");
 
     /* 删除符号链接和设备对象 */
     if (g_DosDeviceName.Buffer)
@@ -833,33 +1797,48 @@ DriverEntry(
 
     DbgPrintEx(0, 0, "[Auxiliary] Auxiliary.sys loaded, initializing InfinityHook...\n");
 
+    status = ExInitializeResourceLite(&g_HiddenProcessesResource);
+    if (!NT_SUCCESS(status))
+        goto InitializationFailed;
+    g_HiddenProcessesInitialized = TRUE;
+    status = PsSetCreateProcessNotifyRoutine(AuxProcessNotify, FALSE);
+    if (!NT_SUCCESS(status))
+        goto InitializationFailed;
+
+    /* Resolve the system process-list push lock so DKOM mutations are
+     * serialized with PsGetNextProcess enumeration and process creation/exit. */
+    AuxInitActiveProcessLock();
+
     /* 直接在 DriverEntry 中初始化并启动 KHook，不需要单独的 IOCTL */
     if (!GetSyscallAddresses())
     {
         DbgPrintEx(0, 0, "[Auxiliary] GetSyscallAddresses failed\n");
-        IoDeleteSymbolicLink(&g_DosDeviceName);
-        IoDeleteDevice(g_DeviceObject);
-        return STATUS_NOT_FOUND;
+        status = STATUS_NOT_FOUND;
+        goto InitializationFailed;
     }
 
     if (!KHook::Initialize(InfinityCallback))
     {
         DbgPrintEx(0, 0, "[Auxiliary] KHook::Initialize failed\n");
-        IoDeleteSymbolicLink(&g_DosDeviceName);
-        IoDeleteDevice(g_DeviceObject);
-        return STATUS_UNSUCCESSFUL;
+        status = STATUS_UNSUCCESSFUL;
+        goto InitializationFailed;
     }
 
     if (!KHook::Start())
     {
         DbgPrintEx(0, 0, "[Auxiliary] KHook::Start failed\n");
         KHook::Stop();
-        IoDeleteSymbolicLink(&g_DosDeviceName);
-        IoDeleteDevice(g_DeviceObject);
-        return STATUS_UNSUCCESSFUL;
+        status = STATUS_UNSUCCESSFUL;
+        goto InitializationFailed;
     }
 
     DbgPrintEx(0, 0, "[Auxiliary] InfinityHook started successfully\n");
 
     return STATUS_SUCCESS;
+
+InitializationFailed:
+    AuxShutdownProcessHiding();
+    IoDeleteSymbolicLink(&g_DosDeviceName);
+    IoDeleteDevice(g_DeviceObject);
+    return status;
 }
