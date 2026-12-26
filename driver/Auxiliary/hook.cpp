@@ -718,27 +718,32 @@ if (!m_HalpOriginalCounterPatched)
                 bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
                                    NT_SUCCESS(EventTraceControl(EtwpStartTrace));
                 RecordStopStage(2);
-                if (m_GetCpuClock && m_GetCpuClockPatched)
-                {
-                        *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
-                        m_GetCpuClockPatched = false;
-                }
-                RecordStopStage(3);
                 if (m_BuildNumber > 18363)
                 {
-                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched && m_OriginalHvlpGetReferenceTimeUsingTscPage == 0)
-                        {
-                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
-                                m_HvlpRefTimePatched = false;
-                        }
+                        /* Match InfinityHookPro restore order: restore the Hvl
+                         * callback while GetCpuClock is still 2, then switch the
+                         * logger back to its original clock source last. */
                         if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
                         {
                                 *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
                                 m_HvlGetQpcBiasPatched = false;
                         }
+                        RecordStopStage(3);
+                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched && m_OriginalHvlpGetReferenceTimeUsingTscPage == 0)
+                        {
+                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
+                                m_HvlpRefTimePatched = false;
+                        }
+                }
+                if (m_GetCpuClock && m_GetCpuClockPatched)
+                {
+                        *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
+                        m_GetCpuClockPatched = false;
                 }
                 RecordStopStage(4);
                 m_Stopping = true;
+                /* Busy wait without timers so in-flight callbacks can leave. */
+                { unsigned long long s = __rdtsc(); while ((__rdtsc() - s) < 5000000000ULL) { YieldProcessor(); } }
                 return bResult;
         }
 
