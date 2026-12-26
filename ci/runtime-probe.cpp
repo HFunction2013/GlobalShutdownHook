@@ -111,6 +111,7 @@ static std::string FormatSnapshot() {
 }
 
 static int WatchUnloadProcess(DWORD scPid, int timeoutSeconds, const char* logPath) {
+    const unsigned long long cyclesPerSecond = 2500000000ULL;
     HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, scPid);
     FILE* logFile = nullptr;
     if (logPath && *logPath) {
@@ -127,7 +128,6 @@ static int WatchUnloadProcess(DWORD scPid, int timeoutSeconds, const char* logPa
     unsigned long long last = start;
     unsigned long long lastEmit = 0;
     DWORD lastUnload = 0xFFFFFFFF, lastKstop = 0xFFFFFFFF;
-    bool reportedExit = false;
     emit("Unload watchdog start: " + FormatSnapshot());
     for (;;) {
         unsigned long long now = __rdtsc();
