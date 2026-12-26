@@ -12,15 +12,6 @@
 #include "../driver/Auxiliary/Auxiliary.h"
 
 
-static std::string Narrow(const wchar_t* w) {
-    if (!w) return std::string();
-    int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 1) return std::string();
-    std::string out(len - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, &out[0], len - 1, nullptr, nullptr);
-    return out;
-}
-
 static std::wstring Widen(const char* s) {
     if (!s) return std::wstring();
     int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
