@@ -238,6 +238,18 @@ static ULONG g_NtNextLeaFlags[8] = {};
 static ULONG g_NtNextCallCount = 0;
 static ULONG_PTR g_NtNextCalls[8] = {};
 static ULONGLONG g_NtNextBytes[16] = {};
+static AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX g_AcquirePushLockShared = NULL;
+static AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX g_ReleasePushLockShared = NULL;
+static ULONG_PTR g_ServiceTable = 0;
+static ULONG g_ServiceEntryRaw = 0;
+static ULONG_PTR g_ServiceCand1 = 0;
+static ULONG_PTR g_ServiceCand2 = 0;
+static ULONG g_ServiceCandFlags = 0;
+static ULONG g_ServiceScanLeaCount = 0;
+static ULONG_PTR g_ServiceScanLea1 = 0;
+static ULONG_PTR g_ServiceScanLea2 = 0;
+static ULONG g_ServiceScanLea1Flags = 0;
+static ULONG g_ServiceScanLea2Flags = 0;
 
 static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
 {
@@ -287,6 +299,27 @@ static BOOLEAN AuxIsWritableImageAddress(ULONG_PTR NtBase, ULONG NtSize, ULONG_P
     return FALSE;
 }
 
+static BOOLEAN AuxIsExecutableImageAddress(ULONG_PTR NtBase, ULONG NtSize, ULONG_PTR Address)
+{
+    if (Address < NtBase || Address >= NtBase + NtSize)
+        return FALSE;
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)NtBase;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return FALSE;
+    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(NtBase + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return FALSE;
+    PIMAGE_SECTION_HEADER sections = IMAGE_FIRST_SECTION(nt);
+    for (USHORT i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        ULONG_PTR sectionStart = NtBase + sections[i].VirtualAddress;
+        ULONG_PTR sectionEnd = sectionStart + sections[i].Misc.VirtualSize;
+        if (Address >= sectionStart && Address < sectionEnd)
+            return (sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+    }
+    return FALSE;
+}
+
 /* PsActiveProcessHead is a doubly-linked LIST_ENTRY. Push-lock values are
  * either small counts or wait-block pointers carrying state in the low bits.
  * Reject self-consistent LIST_ENTRY heads so a busy lock cannot be mistaken
@@ -312,6 +345,94 @@ static BOOLEAN AuxLooksLikeListHead(PVOID Target)
         result = TRUE;
     }
     return result;
+}
+
+/* On builds where PsGetNextProcess is not exported, the NtGetNextProcess export
+ * is a kernel syscall thunk whose service index indexes KiServiceTable. Resolve
+ * that service function and scan it for the push lock passed to the acquire API. */
+static PVOID AuxScanLockInFunction(PUCHAR fn, ULONG_PTR ntBase, ULONG ntSize, ULONG* outLeaCount)
+{
+    PVOID lastLea = NULL;
+    PVOID firstCandidate = NULL;
+    ULONG count = 0;
+    for (ULONG offset = 0; offset < 512;)
+    {
+        hde64s ins;
+        if (!hde64_disasm(fn + offset, &ins) || ins.len == 0)
+            break;
+        if (ins.opcode == 0x8D && ins.modrm_mod == 0 && ins.modrm_rm == 5 && (ins.flags & F_DISP32))
+        {
+            PVOID target = (PVOID)(fn + offset + ins.len + (LONG)ins.disp.disp32);
+            ULONG_PTR address = (ULONG_PTR)target;
+            if (AuxIsWritableImageAddress(ntBase, ntSize, address) && (address & 7) == 0)
+            {
+                ULONG flags = 0;
+                if (address >= ntBase && address < ntBase + ntSize) flags |= 1;
+                if (AuxIsWritableImageAddress(ntBase, ntSize, address)) flags |= 2;
+                if ((address & 7) == 0) flags |= 4;
+                if (count == 0) { g_ServiceScanLea1 = address; g_ServiceScanLea1Flags = flags; }
+                else if (count == 1) { g_ServiceScanLea2 = address; g_ServiceScanLea2Flags = flags; }
+                count++;
+                lastLea = target;
+                if (!firstCandidate && !AuxLooksLikeListHead(target))
+                    firstCandidate = target;
+            }
+        }
+        else if (ins.opcode == 0xE8 && (ins.flags & F_RELATIVE) && lastLea)
+        {
+            ULONG_PTR target = (ULONG_PTR)(fn + offset + ins.len + (LONG)ins.imm.imm32);
+            if (target == (ULONG_PTR)g_AcquirePushLockExclusive ||
+                target == (ULONG_PTR)g_AcquirePushLockShared ||
+                target == (ULONG_PTR)g_ReleasePushLockExclusive ||
+                target == (ULONG_PTR)g_ReleasePushLockShared)
+            {
+                *outLeaCount = count;
+                return lastLea;
+            }
+        }
+        offset += ins.len;
+    }
+    *outLeaCount = count;
+    return firstCandidate;
+}
+
+static PVOID AuxResolveLockViaServiceTable(ULONG_PTR ntBase, ULONG ntSize, PVOID* outShared)
+{
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"KeServiceDescriptorTable");
+    PUCHAR desc = (PUCHAR)MmGetSystemRoutineAddress(&name);
+    if (!desc)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] KeServiceDescriptorTable unavailable\n");
+        return NULL;
+    }
+    ULONG_PTR table = *(PULONG_PTR)desc;
+    g_ServiceTable = table;
+    if (!table)
+        return NULL;
+    g_ServiceEntryRaw = ((PULONG)table)[0xFC];
+    g_ServiceCand1 = table + (LONG)g_ServiceEntryRaw;
+    g_ServiceCand2 = table + (LONG)(g_ServiceEntryRaw >> 4);
+    PVOID fn = NULL;
+    if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand1)) { fn = (PVOID)g_ServiceCand1; g_ServiceCandFlags = 1; }
+    else if (AuxIsExecutableImageAddress(ntBase, ntSize, g_ServiceCand2)) { fn = (PVOID)g_ServiceCand2; g_ServiceCandFlags = 2; }
+    if (!fn)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] Service table candidate invalid raw=%X c1=%p c2=%p\n",
+                   g_ServiceEntryRaw, (PVOID)g_ServiceCand1, (PVOID)g_ServiceCand2);
+        return NULL;
+    }
+    RtlInitUnicodeString(&name, L"ExAcquirePushLockSharedEx");
+    g_AcquirePushLockShared = (AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&name);
+    RtlInitUnicodeString(&name, L"ExReleasePushLockSharedEx");
+    g_ReleasePushLockShared = (AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&name);
+    ULONG leaCount = 0;
+    PVOID lock = AuxScanLockInFunction((PUCHAR)fn, ntBase, ntSize, &leaCount);
+    g_ServiceScanLeaCount = leaCount;
+    DbgPrintEx(0, 0, "[Auxiliary] Service fn=%p flags=%lu lock=%p leas=%lu\n",
+               fn, g_ServiceCandFlags, lock, leaCount);
+    (void)outShared;
+    return lock;
 }
 
 /* PspActiveProcessLock is not exported, but PsGetNextProcess uses it around
@@ -381,6 +502,13 @@ static PVOID AuxFindPspActiveProcessLock(void)
                 }
                 offset += ins.len;
             }
+        }
+        PVOID serviceLock = AuxResolveLockViaServiceTable(ntBase, ntSize, NULL);
+        if (serviceLock)
+        {
+            g_ResolveStage = 4;
+            g_LockValueAtInit = *(volatile ULONGLONG*)serviceLock;
+            return serviceLock;
         }
         return NULL;
     }
@@ -1267,6 +1395,18 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             }
             for (ULONG i = 0; i < 16; i++)
                 diag.NtNextBytes[i] = g_NtNextBytes[i];
+            diag.ServiceEntryRaw = g_ServiceEntryRaw;
+            diag.ServiceCandFlags = g_ServiceCandFlags;
+            diag.ServiceTable = g_ServiceTable;
+            diag.ServiceCand1 = g_ServiceCand1;
+            diag.ServiceCand2 = g_ServiceCand2;
+            diag.SharedAcquireAddress = (ULONG_PTR)g_AcquirePushLockShared;
+            diag.SharedReleaseAddress = (ULONG_PTR)g_ReleasePushLockShared;
+            diag.ServiceScanLeaCount = g_ServiceScanLeaCount;
+            diag.ServiceScanLea1 = g_ServiceScanLea1;
+            diag.ServiceScanLea2 = g_ServiceScanLea2;
+            diag.ServiceScanLea1Flags = g_ServiceScanLea1Flags;
+            diag.ServiceScanLea2Flags = g_ServiceScanLea2Flags;
             *(PAUX_DKOM_DIAG)Irp->AssociatedIrp.SystemBuffer = diag;
             info = sizeof(diag);
         }

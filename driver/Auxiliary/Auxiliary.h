@@ -74,6 +74,18 @@ typedef struct _AUX_DKOM_DIAG {
     ULONG NtNextLeaFlags[8];
     ULONGLONG NtNextCalls[8];
     ULONGLONG NtNextBytes[16];
+    ULONG ServiceEntryRaw;
+    ULONG ServiceCandFlags;
+    ULONGLONG ServiceTable;
+    ULONGLONG ServiceCand1;
+    ULONGLONG ServiceCand2;
+    ULONGLONG SharedAcquireAddress;
+    ULONGLONG SharedReleaseAddress;
+    ULONG ServiceScanLeaCount;
+    ULONGLONG ServiceScanLea1;
+    ULONGLONG ServiceScanLea2;
+    ULONG ServiceScanLea1Flags;
+    ULONG ServiceScanLea2Flags;
 } AUX_DKOM_DIAG, *PAUX_DKOM_DIAG;
 #ifdef __cplusplus
 }

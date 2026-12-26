@@ -269,6 +269,12 @@ static bool QueryDkomDiag() {
     LogIssue(15, "DKOM api stage=%lu PsGetNextProcess=%llX Ex=%llX Thread=%llX acq=%llX rel=%llX",
                 diag.ResolveStage, diag.PsNextProcessAddress, diag.PsNextProcessExAddress,
                 diag.PsNextProcessThreadAddress, diag.AcquireAddress, diag.ReleaseAddress);
+    LogIssue(15, "DKOM serviceTable=%llX entry=%X candFlags=%lu cand1=%llX cand2=%llX sharedAcq=%llX sharedRel=%llX scanLeas=%lu lea1=%llX/%lX lea2=%llX/%lX",
+                diag.ServiceTable, diag.ServiceEntryRaw, diag.ServiceCandFlags,
+                diag.ServiceCand1, diag.ServiceCand2, diag.SharedAcquireAddress,
+                diag.SharedReleaseAddress, diag.ServiceScanLeaCount,
+                diag.ServiceScanLea1, diag.ServiceScanLea1Flags,
+                diag.ServiceScanLea2, diag.ServiceScanLea2Flags);
     LogIssue(15, "DKOM NtGetNextProcess=%llX leaCount=%lu callCount=%lu",
                 diag.NtNextProcessAddress, diag.NtNextLeaCount, diag.NtNextCallCount);
     for (ULONG i = 0; i < diag.NtNextLeaCount && i < 8; ++i)
