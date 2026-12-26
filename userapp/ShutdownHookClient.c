@@ -28,6 +28,8 @@
 #define DBG_PRINT(fmt, ...) \
     printf("[DEBUG][%s:%d] " fmt "\n", __FUNCTION__, __LINE__, ##__VA_ARGS__)
 
+static void ReadPassword(const char *prompt, WCHAR *buf, int bufLen);
+
 /* ---- advapi32 函数声明（用于测试） ---- */
 typedef BOOL (WINAPI *PFN_InitiateSystemShutdownExW)(
     LPWSTR lpMachineName, LPWSTR lpMessage, DWORD dwTimeout,
