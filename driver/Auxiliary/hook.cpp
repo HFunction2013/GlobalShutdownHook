@@ -717,13 +717,22 @@ if (!m_HalpOriginalCounterPatched)
                 m_Stopping = true;
                 m_DetectThreadStatus = false;
                 RecordStopStage(2);
-                EventTraceControl(EtwpUpdateTrace, false);
+                bool bResult = NT_SUCCESS(EventTraceControl(EtwpUpdateTrace, false));
+                if (!bResult)
+                {
+                        bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace));
+                        if (bResult)
+                                EventTraceControl(EtwpStartTrace);
+                }
+                /* Let in-flight ETW timestamp calls drain before clock hooks restored. */
+                { unsigned long long s = __rdtsc(); while ((__rdtsc() - s) < 300000000ULL) { YieldProcessor(); } }
                 if (m_GetCpuClock && m_GetCpuClockPatched)
                 {
                         *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
                         m_GetCpuClockPatched = false;
                 }
                 RecordStopStage(3);
+                { unsigned long long s = __rdtsc(); while ((__rdtsc() - s) < 100000000ULL) { YieldProcessor(); } }
                 if (m_BuildNumber > 18363)
                 {
                         if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
@@ -733,7 +742,7 @@ if (!m_HalpOriginalCounterPatched)
                         }
                 }
                 RecordStopStage(4);
-                return true;
+                return bResult;
         }
 
 }
