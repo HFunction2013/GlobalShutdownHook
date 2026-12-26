@@ -30,6 +30,12 @@ namespace KHook
         unsigned long long m_OriginalHvlpGetReferenceTimeUsingTscPage = 0;
         typedef __int64 (*FHvlGetQpcBias)();
         FHvlGetQpcBias m_OriginalHvlGetQpcBias = nullptr;
+        unsigned long long m_OriginalHalpOriginalPerformanceCounter = 0;
+        bool m_HvlGetQpcBiasPatched = false;
+        bool m_HvlpRefTimePatched = false;
+        bool m_HalpOriginalCounterPatched = false;
+        bool m_HalpCounterTypePatched = false;
+        bool m_GetCpuClockPatched = false;
         CLIENT_ID m_ClientId = { 0 };
 
         // 修改跟踪设置
@@ -460,7 +466,9 @@ namespace KHook
                                 (reinterpret_cast<char*>(addressHalpOriginalPerformanceCounter) + 7 + *reinterpret_cast<int*>(reinterpret_cast<char*>(addressHalpOriginalPerformanceCounter) + 3));
                         DbgPrintEx(0, 0, "[%s] HalpOriginalPerformanceCounter Is 0x%llX \n", __FUNCTION__, m_HalpOriginalPerformanceCounter);
                         if (!m_HalpOriginalPerformanceCounter) return false;
-                        DbgPrintEx(0, 0, "[%s] HalpOriginalPerformanceCounter Value Is 0x%llX \n", __FUNCTION__, *reinterpret_cast<unsigned long long*>(m_HalpOriginalPerformanceCounter));
+                        DbgPrintEx(0, 0, "[%s] m_HalpOriginalPerformanceCounter Value Is 0x%llX \n", __FUNCTION__, *reinterpret_cast<unsigned long long*>(m_HalpOriginalPerformanceCounter));
+if (!m_HalpOriginalCounterPatched)
+                                m_OriginalHalpOriginalPerformanceCounter = *reinterpret_cast<unsigned long long*>(m_HalpOriginalPerformanceCounter);
 
                         //HalpPerformanceCounter中类型的指针，后面进行修改时使用
                         m_HalpPerformanceCounterType = (ULONG*)((ULONG_PTR)(*(PVOID*)m_HalpPerformanceCounter) + HALP_PERFORMANCE_COUNTER_TYPE_OFFSET);
@@ -555,6 +563,7 @@ namespace KHook
                         // 直接修改函数指针
                         DbgPrintEx(0, 0, "[%s] GetCpuClock Is 0x%p\n", __FUNCTION__, *m_GetCpuClock);
                         *m_GetCpuClock = SelfGetCpuClock;
+                        m_GetCpuClockPatched = true;
                         DbgPrintEx(0, 0, "[%s] Update GetCpuClock Is 0x%p\n", __FUNCTION__, *m_GetCpuClock);
                 }
                 else
@@ -565,6 +574,7 @@ namespace KHook
                         *   该函数里面又有两个函数指针,第一个就是HvlGetQpcBias,就是我们的目标
                         */
                         *m_GetCpuClock = (void*)2;
+                        m_GetCpuClockPatched = true;
                         DbgPrintEx(0, 0, "[%s] Update GetCpuClock Is %p \n", __FUNCTION__, *m_GetCpuClock);
 
                         // 保存旧HvlGetQpcBias地址,方便后面清理的时候复原环境
@@ -580,6 +590,7 @@ namespace KHook
                                 if (m_OriginalHvlpGetReferenceTimeUsingTscPage == 0) //只在HvlpGetReferenceTimeUsingTscPage值为空时才设置，其它保持原始不变
                                 {
                                         *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = (ULONGLONG)FakeGetReferenceTimeUsingTscPage;
+                                        m_HvlpRefTimePatched = true;
                                         DbgPrintEx(0, 0, "[%s] Update HvlpGetReferenceTimeUsingTscPage Value : %p \n", __FUNCTION__, (PVOID)FakeGetReferenceTimeUsingTscPage);
                                 }
 
@@ -593,11 +604,13 @@ namespace KHook
                         {
                                 //更改 HalpOriginalPerformanceCounter，原值为 m_HalpPerformanceCounter的值 
                                 *(unsigned long long*)m_HalpOriginalPerformanceCounter = m_HalpOriginalPerformanceCounterCopy;
+                                m_HalpOriginalCounterPatched = true;
                                 DbgPrintEx(0, 0, "[%s] Update HalpOriginalPerformanceCounter Value: %llX\n", __FUNCTION__, m_HalpOriginalPerformanceCounterCopy);
                                 LARGE_INTEGER li = KeQueryPerformanceCounter(NULL);
                                 DbgPrintEx(0, 0, "[%s] Tick Count %lld \n", __FUNCTION__, li.QuadPart);
                                 //需要把性能计数器类型改为虚拟机环境下的判断值，调整逻辑 参见 HalpTimerSelectRoles 中的 HalpTimerFindIdealPerformanceCounterSource
-                                *m_HalpPerformanceCounterType = m_VmHalpPerformanceCounterType;  //改为虚拟机环境中的类型，7或者8
+                                *m_HalpPerformanceCounterType = m_VmHalpPerformanceCounterType;
+                                m_HalpCounterTypePatched = true;  //改为虚拟机环境中的类型，7或者8
                                 DbgPrintEx(0, 0, "[%s] Update HalpPerformanceCounterType Value : %d\n", __FUNCTION__, m_VmHalpPerformanceCounterType);
                                 li = KeQueryPerformanceCounter(NULL);
                                 DbgPrintEx(0, 0, "[%s] Tick Count %lld \n", __FUNCTION__, li.QuadPart);
@@ -606,6 +619,7 @@ namespace KHook
 
                         // 设置钩子
                         *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)FakeHvlGetQpcBias;
+                        m_HvlGetQpcBiasPatched = true;
                         DbgPrintEx(0, 0, "[%s] Update HvlGetQpcBias Value is %p \n", __FUNCTION__, FakeHvlGetQpcBias);
 
                 }
@@ -650,73 +664,16 @@ namespace KHook
         {
                 RecordStopStage(1);
                 m_Stopping = true;
-                // 停止检测线程
                 m_DetectThreadStatus = false;
 
                 bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) && NT_SUCCESS(EventTraceControl(EtwpStartTrace));
                 RecordStopStage(2);
                 DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
 
-                // Issue #13: restore hooks before waiting for the detect thread.
-                // Waiting first can let the thread re-enter the patched clock path.
-                *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
-                RecordStopStage(3);
-                DbgPrintEx(0, 0, "[%s] Restore GetCpuClock is  %p \n", __FUNCTION__, *m_GetCpuClock);
-                // Win10 1909以上系统需要恢复环境
-                if (m_BuildNumber > 18363)
-                {
-
-                        if (m_HvlpGetReferenceTimeUsingTscPage)
-                        {
-                                //还原 HvlpGetReferenceTimeUsingTscPage的值为m_OriginalHvlpGetReferenceTimeUsingTscPage，也即 0
-                                if (m_OriginalHvlpGetReferenceTimeUsingTscPage == 0)
-                                {
-                                        *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
-                                        DbgPrintEx(0, 0, "[%s] Restore HvlpGetReferenceTimeUsingTscPage Value is  0x%llX \n", __FUNCTION__, m_OriginalHvlpGetReferenceTimeUsingTscPage);
-                                }
-                        }
-
-                        //只在物理机上进行以下还原
-                        if (m_OriginalHalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE)
-                        {
-                                LARGE_INTEGER liBegin = KeQueryPerformanceCounter(NULL);
-                                DbgPrintEx(0, 0, "[%s] Tick Count Before Restore %lld \n", __FUNCTION__, liBegin.QuadPart);
-                                //还原 顺序保持下面的顺序
-                                *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
-                                //不能还原m_HalpOriginalPerformanceCounter为原始的值 m_HalpPerformanceCounter, 
-                                //而需要保留m_HalpOriginalPerformanceCounter为m_HalpOriginalPerformanceCounterCopy的值
-                                //否则还原后计数器时间返回会比之前小很多导致死锁
-                                //*(unsigned long long*)m_HalpOriginalPerformanceCounter = m_HalpPerformanceCounter;
-
-                                LARGE_INTEGER liEndFix = KeQueryPerformanceCounter(NULL);
-                                //修正睡眠之后恢复正常停止时时间错误导致系统假死问题
-                                if (liEndFix.QuadPart - liBegin.QuadPart > HALP_PERFORMANCE_COUNTER_BASE_RATE)
-                                {
-                                        LONGLONG llQpcValue = *m_QpcPointer;
-                                        llQpcValue -= liEndFix.QuadPart - liBegin.QuadPart;
-                                        *m_QpcPointer = llQpcValue;
-                                        DbgPrintEx(0, 0, "[%s] Fix Qpc Value :%llX\n", __FUNCTION__, llQpcValue);
-                                }
-
-                                LARGE_INTEGER liEnd = KeQueryPerformanceCounter(NULL);
-                                DbgPrintEx(0, 0, "[%s] Restore HalpPerformanceCounterType Value is  %ld \n", __FUNCTION__, m_OriginalHalpPerformanceCounterType);
-                                DbgPrintEx(0, 0, "[%s] Tick Count After Restore %lld \n", __FUNCTION__, liEnd.QuadPart);
-                                if (m_QpcMdl)
-                                {
-                                        DbgPrintEx(0, 0, "[%s] Free Qpc Mdl\n", __FUNCTION__);
-                                        IoFreeMdl(m_QpcMdl);
-                                        m_QpcMdl = NULL;
-                                }
-                        }
-                        *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
-                        DbgPrintEx(0, 0, "[%s] Restore HvlGetQpcBias is %p \n", __FUNCTION__, m_OriginalHvlGetQpcBias);
-
-                }
-
-                // All hooks are restored now; no new callback can be started.
-                RecordStopStage(4);
-                // Wait for the detect thread to observe m_DetectThreadStatus=false
-                // before releasing its object or returning to DriverUnload.
+                // Wait for the detect thread while the hooks are still installed:
+                // the thread may execute one last KeQueryPerformanceCounter before
+                // it observes m_DetectThreadStatus == false. Restoring first would
+                // let it re-enter a partially restored clock path.
                 if (m_DetectThreadObject)
                 {
                         RecordStopStage(5);
@@ -742,9 +699,91 @@ namespace KHook
                         DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
                 }
 
-                /* No timer-based delay: restored performance-counter state may
-                 * make KeDelayExecutionThread unreliable. New callbacks are
-                 * rejected above, so the remaining finite callbacks drain. */
+                if (m_GetCpuClock && m_GetCpuClockPatched)
+                {
+                        *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
+                        m_GetCpuClockPatched = false;
+                }
+                RecordStopStage(3);
+                DbgPrintEx(0, 0, "[%s] Restore GetCpuClock is  %p \n", __FUNCTION__, m_GetCpuClock ? *m_GetCpuClock : nullptr);
+
+                if (m_BuildNumber > 18363)
+                {
+                        // Restore the reference-time callback first so no CPU can
+                        // enter this driver while the counter source is restored.
+                        if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
+                        {
+                                *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
+                                m_HvlGetQpcBiasPatched = false;
+                                DbgPrintEx(0, 0, "[%s] Restore HvlGetQpcBias is %p \n", __FUNCTION__, m_OriginalHvlGetQpcBias);
+                        }
+                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched)
+                        {
+                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
+                                m_HvlpRefTimePatched = false;
+                                DbgPrintEx(0, 0, "[%s] Restore HvlpGetReferenceTimeUsingTscPage Value is 0x%llX \n", __FUNCTION__, m_OriginalHvlpGetReferenceTimeUsingTscPage);
+                        }
+
+                        if (m_OriginalHalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE &&
+                            m_HalpPerformanceCounterType && m_HalpCounterTypePatched)
+                        {
+                                // Keep QPC monotonic across switching back from the
+                                // hypervisor counter path to the original physical
+                                // counter object. A negative jump is as dangerous as
+                                // a positive one: queued timers effectively never fire.
+                                LARGE_INTEGER beforeRestore = KeQueryPerformanceCounter(NULL);
+                                *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
+                                m_HalpCounterTypePatched = false;
+                                if (m_HalpOriginalCounterPatched && m_HalpOriginalPerformanceCounter)
+                                {
+                                        *(unsigned long long*)m_HalpOriginalPerformanceCounter = m_OriginalHalpOriginalPerformanceCounter;
+                                        m_HalpOriginalCounterPatched = false;
+                                }
+                                LARGE_INTEGER afterRestore = KeQueryPerformanceCounter(NULL);
+                                LONGLONG delta = afterRestore.QuadPart - beforeRestore.QuadPart;
+                                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                                        L"AuxQpcBefore", REG_QWORD, &beforeRestore.QuadPart, sizeof(LONGLONG));
+                                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                                        L"AuxQpcAfter", REG_QWORD, &afterRestore.QuadPart, sizeof(LONGLONG));
+                                RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE,
+                                        L"\\Registry\\Machine\\SOFTWARE\\GlobalShutdownHook",
+                                        L"AuxQpcDelta", REG_QWORD, &delta, sizeof(LONGLONG));
+                                DbgPrintEx(0, 0, "[%s] QPC before=%lld after=%lld delta=%lld\n",
+                                           __FUNCTION__, beforeRestore.QuadPart, afterRestore.QuadPart, delta);
+                                if (m_QpcPointer && (delta > HALP_PERFORMANCE_COUNTER_BASE_RATE || delta < -HALP_PERFORMANCE_COUNTER_BASE_RATE))
+                                {
+                                        // Cancel the discontinuity in the global QPC bias
+                                        // so both kernel timers and user-mode QPC see the
+                                        // same continuous timeline as before unloading.
+                                        *m_QpcPointer -= delta;
+                                        DbgPrintEx(0, 0, "[%s] Corrected QPC bias by %lld (bias now %lld)\n",
+                                                   __FUNCTION__, -delta, *m_QpcPointer);
+                                }
+                                if (m_QpcMdl && m_QpcPointer)
+                                {
+                                        MmUnmapLockedPages(m_QpcPointer, m_QpcMdl);
+                                        IoFreeMdl(m_QpcMdl);
+                                        m_QpcMdl = NULL;
+                                        m_QpcPointer = NULL;
+                                }
+                                if (m_HalpOriginalPerformanceCounterCopy)
+                                {
+                                        ExFreePoolWithTag((PVOID)m_HalpOriginalPerformanceCounterCopy, 'freP');
+                                        m_HalpOriginalPerformanceCounterCopy = 0;
+                                }
+                        }
+                        else if (m_OriginalHalpPerformanceCounterType == HALP_PERFORMANCE_COUNTER_TYPE_PHYSICAL_MACHINE &&
+                                 m_HalpCounterTypePatched && m_HalpPerformanceCounterType)
+                        {
+                                *m_HalpPerformanceCounterType = m_OriginalHalpPerformanceCounterType;
+                                m_HalpCounterTypePatched = false;
+                        }
+                }
+                RecordStopStage(4);
+
+                /* New callbacks are rejected above; drain any that already entered. */
                 RecordStopStage(7);
                 while (InterlockedCompareExchange(&m_ActiveCallbacks, 0, 0) != 0)
                 {
@@ -762,4 +801,5 @@ namespace KHook
                 }
                 return bResult;
         }
+
 }

@@ -119,16 +119,28 @@ jobs:
           }
           Mark 'Unload validation: before registry key creation'
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
-          Mark 'Unload validation: starting asynchronous sc stop'
-          Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -NoNewWindow
+          Mark 'Unload validation: starting sc stop'
+          $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
           Mark 'Unload validation: sc stop process launched'
-          foreach ($delay in @(2, 8, 12)) {
-            Start-Sleep -Seconds $delay
-            $snapshot = reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Out-String
-            $snapshot | Tee-Object -FilePath "$out/stage-$delay.txt"
-            gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body "Unload stage snapshot:`n$snapshot"
+          if (-not $stop.WaitForExit(15000)) {
+            reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Tee-Object -FilePath "$out/stage-timeout.txt"
+            Mark 'Unload validation: sc stop did not exit within 15 seconds'
+            throw 'Auxiliary unload timed out'
           }
-          Mark 'Unload validation: progress scheduled'
+          $stop.WaitForExit()
+          $snapshot = reg.exe query HKLM\SOFTWARE\GlobalShutdownHook 2>&1 | Out-String
+          $snapshot | Tee-Object -FilePath "$out/stage-final.txt"
+          $service = sc.exe query GshCiAuxiliary 2>&1 | Out-String
+          $service | Tee-Object -FilePath "$out/service-final.txt"
+          if ($stop.ExitCode -ne 0) {
+            Mark "Unload validation: sc stop failed with exit code $($stop.ExitCode)"
+            throw "Auxiliary unload failed: $($stop.ExitCode)"
+          }
+          if ($service -notmatch 'STOPPED') {
+            Mark 'Unload validation: service did not reach STOPPED'
+            throw 'Auxiliary service did not reach STOPPED'
+          }
+          Mark "Unload validation: sc stop exited 0 and service is STOPPED; $snapshot"
 
       - name: Upload Auxiliary runtime and unload diagnostics
         if: always()

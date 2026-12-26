@@ -14,6 +14,7 @@
 #include "hook.hpp"
 #include "imports.hpp"
 #include "Auxiliary.h"
+#include "hde/hde64.h"
 
 /* ============================================================
  *  全局变量
@@ -208,6 +209,136 @@ static LONG AuxFindActiveProcessLinksOffset(void)
     return pidOffset + (LONG)sizeof(HANDLE);
 }
 
+typedef VOID (NTAPI *AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX)(PVOID PushLock, ULONG_PTR Flags);
+typedef VOID (NTAPI *AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX)(PVOID PushLock, ULONG_PTR Flags);
+
+static PVOID g_PspActiveProcessLock = NULL;
+static AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX g_AcquirePushLockExclusive = NULL;
+static AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX g_ReleasePushLockExclusive = NULL;
+
+static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
+{
+    ULONG length = 0;
+    NTSTATUS status = ZwQuerySystemInformation(SystemModuleInformation, &length, 0, &length);
+    if (!length)
+        return FALSE;
+    PSYSTEM_MODULE_INFORMATION modules = (PSYSTEM_MODULE_INFORMATION)ExAllocatePoolWithTag(
+        NonPagedPool, length, 'AuxL');
+    if (!modules)
+        return FALSE;
+
+    BOOLEAN found = FALSE;
+    status = ZwQuerySystemInformation(SystemModuleInformation, modules, length, 0);
+    if (NT_SUCCESS(status) && modules->ulModuleCount > 0)
+    {
+        /* The kernel image is the first entry returned by SystemModuleInformation. */
+        PSYSTEM_MODULE_INFORMATION_ENTRY entry = &modules->Modules[0];
+        if (entry->Base && entry->Size)
+        {
+            *Base = (ULONG_PTR)entry->Base;
+            *Size = entry->Size;
+            found = TRUE;
+        }
+    }
+    ExFreePoolWithTag(modules, 'AuxL');
+    return found;
+}
+
+/* PspActiveProcessLock is not exported, but PsGetNextProcess uses it around
+ * every ActiveProcessLinks traversal. Resolve the lock address from the
+ * function's RIP-relative LEA operands instead of hard-coding a kernel offset. */
+static PVOID AuxFindPspActiveProcessLock(void)
+{
+    ULONG_PTR ntBase = 0;
+    ULONG ntSize = 0;
+    if (!AuxGetNtoskrnlRange(&ntBase, &ntSize))
+        return NULL;
+
+    UNICODE_STRING routineName = RTL_CONSTANT_STRING(L"PsGetNextProcess");
+    PUCHAR fn = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
+    if (!fn)
+        return NULL;
+
+    PVOID candidate = NULL;
+    ULONG matches = 0;
+    for (ULONG offset = 0; offset < 192;)
+    {
+        hde64s instruction;
+        if (!hde64_disasm(fn + offset, &instruction) || instruction.len == 0)
+            break;
+        if (instruction.opcode == 0x8D &&
+            instruction.modrm_mod == 0 && instruction.modrm_rm == 5 &&
+            (instruction.flags & F_DISP32))
+        {
+            PVOID target = (PVOID)((PUCHAR)fn + offset + instruction.len +
+                                   (LONG)instruction.disp.disp32);
+            ULONG_PTR address = (ULONG_PTR)target;
+            if (address >= ntBase && address + sizeof(ULONGLONG) <= ntBase + ntSize)
+            {
+                ULONGLONG value = *(volatile ULONGLONG*)target;
+                BOOLEAN looksLikeKernelPointer = ((value >> 48) == 0xFFFF);
+                BOOLEAN looksLikeListHead = looksLikeKernelPointer && ((value & 0xF) == 0);
+                if (!looksLikeListHead)
+                {
+                    if (candidate == target)
+                    {
+                        matches++;
+                    }
+                    else if (!candidate)
+                    {
+                        candidate = target;
+                        matches = 1;
+                    }
+                }
+            }
+        }
+        offset += instruction.len;
+    }
+    if (!candidate)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] PspActiveProcessLock resolution failed\n");
+        return NULL;
+    }
+    return candidate;
+}
+
+static BOOLEAN AuxInitActiveProcessLock(VOID)
+{
+    UNICODE_STRING acquireName = RTL_CONSTANT_STRING(L"ExAcquirePushLockExclusiveEx");
+    UNICODE_STRING releaseName = RTL_CONSTANT_STRING(L"ExReleasePushLockExclusiveEx");
+    g_AcquirePushLockExclusive =
+        (AUX_ACQUIRE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&acquireName);
+    g_ReleasePushLockExclusive =
+        (AUX_RELEASE_PUSH_LOCK_EXCLUSIVE_EX)MmGetSystemRoutineAddress(&releaseName);
+    if (!g_AcquirePushLockExclusive || !g_ReleasePushLockExclusive)
+    {
+        DbgPrintEx(0, 0, "[Auxiliary] Push-lock APIs unavailable\n");
+        return FALSE;
+    }
+    g_PspActiveProcessLock = AuxFindPspActiveProcessLock();
+    if (!g_PspActiveProcessLock)
+        return FALSE;
+    DbgPrintEx(0, 0, "[Auxiliary] Resolved PspActiveProcessLock=%p\n", g_PspActiveProcessLock);
+    return TRUE;
+}
+
+static BOOLEAN AuxLockActiveProcessList(VOID)
+{
+    if (!g_PspActiveProcessLock || !g_AcquirePushLockExclusive)
+        return FALSE;
+    KeEnterCriticalRegion();
+    g_AcquirePushLockExclusive(g_PspActiveProcessLock, 0);
+    return TRUE;
+}
+
+static VOID AuxUnlockActiveProcessList(BOOLEAN Locked)
+{
+    if (!Locked)
+        return;
+    g_ReleasePushLockExclusive(g_PspActiveProcessLock, 0);
+    KeLeaveCriticalRegion();
+}
+
 /* Signer -> SE_SIGNING_LEVEL tables (PPLcontrol Utils.cpp). */
 static UCHAR AuxGetSignatureLevel(UCHAR SignerType)
 {
@@ -352,38 +483,49 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     PAUX_HIDDEN_PROCESS Record;
     PAUX_HIDDEN_PROCESS ExitingRecord = NULL;
     PAUX_HIDDEN_PROCESS* Link;
+    BOOLEAN listLocked = FALSE;
     UNREFERENCED_PARAMETER(ParentId);
 
     if (Create || !g_HiddenProcessesInitialized || g_OffsetActiveProcessLinks < 0)
         return;
 
     AuxLockHiddenProcesses();
-    ExitingLinks = (PLIST_ENTRY)((PUCHAR)IoGetCurrentProcess() + g_OffsetActiveProcessLinks);
-
-    /* Restore an exiting target before the kernel dismantles its list entry. */
-    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+    if (g_HiddenProcesses && g_PspActiveProcessLock)
     {
-        if (Record->Pid == ProcessId)
+        listLocked = AuxLockActiveProcessList();
+        if (!listLocked)
         {
-            AuxRestoreHiddenRecordLocked(Record);
-            break;
+            AuxUnlockHiddenProcesses();
+            return;
         }
-    }
+        ExitingLinks = (PLIST_ENTRY)((PUCHAR)IoGetCurrentProcess() + g_OffsetActiveProcessLinks);
 
-    /* Saved neighbors must remain visible, live list nodes. Redirect records
-     * around this exiting node before the kernel removes it. */
-    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
-    {
-        if (!Record->Hidden || Record->Pid == ProcessId)
-            continue;
-        PLIST_ENTRY HiddenLinks =
-            (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
-        if (Record->SavedLinks.Blink == ExitingLinks)
-            Record->SavedLinks.Blink = ExitingLinks->Blink;
-        if (HiddenLinks->Flink == ExitingLinks)
-            HiddenLinks->Flink = ExitingLinks->Flink;
-        if (HiddenLinks->Blink == ExitingLinks)
-            HiddenLinks->Blink = ExitingLinks->Blink;
+        /* Restore an exiting target before the kernel dismantles its list entry. */
+        for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+        {
+            if (Record->Pid == ProcessId)
+            {
+                AuxRestoreHiddenRecordLocked(Record);
+                break;
+            }
+        }
+
+        /* Saved neighbors must remain visible, live list nodes. Redirect records
+         * around this exiting node before the kernel removes it. */
+        for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+        {
+            if (!Record->Hidden || Record->Pid == ProcessId)
+                continue;
+            PLIST_ENTRY HiddenLinks =
+                (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
+            if (Record->SavedLinks.Blink == ExitingLinks)
+                Record->SavedLinks.Blink = ExitingLinks->Blink;
+            if (HiddenLinks->Flink == ExitingLinks)
+                HiddenLinks->Flink = ExitingLinks->Flink;
+            if (HiddenLinks->Blink == ExitingLinks)
+                HiddenLinks->Blink = ExitingLinks->Blink;
+        }
+        AuxUnlockActiveProcessList(listLocked);
     }
 
     Link = &g_HiddenProcesses;
@@ -413,11 +555,14 @@ static NTSTATUS AuxHideProcess(HANDLE pid)
     PEPROCESS Process = NULL;
     PLIST_ENTRY List;
     NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN listLocked = FALSE;
 
     if (!pid || !g_HiddenProcessesInitialized)
         return STATUS_INVALID_PARAMETER;
     if (g_HidingShuttingDown)
         return STATUS_DEVICE_NOT_READY;
+    if (!g_PspActiveProcessLock)
+        return STATUS_NOT_SUPPORTED;
     if (g_OffsetActiveProcessLinks < 0)
         g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
     if (g_OffsetActiveProcessLinks < 0)
@@ -449,6 +594,13 @@ static NTSTATUS AuxHideProcess(HANDLE pid)
         NewRecord->Process = Process;
         NewRecord->Pid = pid;
         Record = NewRecord;
+    }
+
+    listLocked = AuxLockActiveProcessList();
+    if (!listLocked)
+    {
+        status = STATUS_NOT_SUPPORTED;
+        goto Exit;
     }
 
     List = (PLIST_ENTRY)((PUCHAR)Record->Process + g_OffsetActiveProcessLinks);
@@ -491,6 +643,7 @@ static NTSTATUS AuxHideProcess(HANDLE pid)
     }
 
 Exit:
+    AuxUnlockActiveProcessList(listLocked);
     AuxUnlockHiddenProcesses();
     if (NewRecord)
     {
@@ -504,6 +657,7 @@ static NTSTATUS AuxUnhideProcess(HANDLE pid)
 {
     PAUX_HIDDEN_PROCESS* Link;
     PAUX_HIDDEN_PROCESS Removed = NULL;
+    BOOLEAN listLocked = FALSE;
 
     if (!pid || !g_HiddenProcessesInitialized)
         return STATUS_INVALID_PARAMETER;
@@ -517,7 +671,17 @@ static NTSTATUS AuxUnhideProcess(HANDLE pid)
         if ((*Link)->Pid == pid)
         {
             Removed = *Link;
-            AuxRestoreHiddenRecordLocked(Removed);
+            if (Removed->Hidden)
+            {
+                listLocked = AuxLockActiveProcessList();
+                if (!listLocked)
+                {
+                    Removed = NULL;
+                    break;
+                }
+                AuxRestoreHiddenRecordLocked(Removed);
+                AuxUnlockActiveProcessList(listLocked);
+            }
             *Link = Removed->Next;
             break;
         }
@@ -537,13 +701,22 @@ static VOID AuxShutdownProcessHiding(VOID)
 {
     PAUX_HIDDEN_PROCESS Records;
     PAUX_HIDDEN_PROCESS Record;
+    BOOLEAN listLocked = FALSE;
     if (!g_HiddenProcessesInitialized)
         return;
 
     g_HidingShuttingDown = TRUE;
     AuxLockHiddenProcesses();
-    for (Record = g_HiddenProcesses; Record; Record = Record->Next)
-        AuxRestoreHiddenRecordLocked(Record);
+    if (g_HiddenProcesses)
+    {
+        listLocked = AuxLockActiveProcessList();
+        if (listLocked)
+        {
+            for (Record = g_HiddenProcesses; Record; Record = Record->Next)
+                AuxRestoreHiddenRecordLocked(Record);
+            AuxUnlockActiveProcessList(listLocked);
+        }
+    }
     Records = g_HiddenProcesses;
     g_HiddenProcesses = NULL;
     AuxUnlockHiddenProcesses();
@@ -1055,6 +1228,10 @@ DriverEntry(
     status = PsSetCreateProcessNotifyRoutine(AuxProcessNotify, FALSE);
     if (!NT_SUCCESS(status))
         goto InitializationFailed;
+
+    /* Resolve the system process-list push lock so DKOM mutations are
+     * serialized with PsGetNextProcess enumeration and process creation/exit. */
+    AuxInitActiveProcessLock();
 
     /* 直接在 DriverEntry 中初始化并启动 KHook，不需要单独的 IOCTL */
     if (!GetSyscallAddresses())
