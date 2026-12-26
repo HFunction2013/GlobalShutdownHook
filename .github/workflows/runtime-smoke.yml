@@ -112,17 +112,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $env:GH_EXE = (Get-Command gh.exe).Source
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           reg.exe add HKLM\SOFTWARE\GlobalShutdownHook /f | Out-Null
           'Unload validation: starting sc stop' | Tee-Object -FilePath "$out/markers.txt" -Append
+          # Start the native RDTSC-based registry watcher BEFORE sc stop so it
+          # is already running if the unload path breaks timers or process creation.
+          $watch = Start-Process "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" -ArgumentList @('watch-unload-reg','30',"$out\unload-watchdog.txt") -PassThru -NoNewWindow
           $stop = Start-Process sc.exe -ArgumentList 'stop','GshCiAuxiliary' -RedirectStandardOutput "$out/stop.stdout.txt" -RedirectStandardError "$out/stop.stderr.txt" -PassThru -NoNewWindow
-          # The native watchdog uses RDTSC (not QPC/timers), polls the driver's
-          # registry stage values, appends a log, and posts updates to issue #13
-          # via fire-and-forget gh child processes. No PowerShell timer waits.
-          & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" watch-unload $stop.Id 30 "$out/unload-watchdog.txt"
-          $watchExit = $LASTEXITCODE
+          $watch.WaitForExit()
+          $watchExit = $watch.ExitCode
           if ($watchExit -ne 0) {
             throw "Auxiliary unload watchdog failed with exit code $watchExit"
           }

@@ -170,6 +170,53 @@ static int WatchUnloadProcess(DWORD scPid, int timeoutSeconds, const char* logPa
     }
 }
 
+
+static int WatchUnloadRegistry(int timeoutSeconds, const char* logPath) {
+    const unsigned long long cyclesPerSecond = 2500000000ULL;
+    FILE* logFile = nullptr;
+    if (logPath && *logPath) fopen_s(&logFile, logPath, "a");
+    auto emit = [&](const std::string& line) {
+        std::printf("%s\n", line.c_str());
+        std::fflush(stdout);
+        if (logFile) { std::fprintf(logFile, "%s\n", line.c_str()); std::fflush(logFile); }
+    };
+
+    unsigned long long start = __rdtsc();
+    unsigned long long lastEmit = 0;
+    DWORD lastUnload = 0xFFFFFFFF, lastKstop = 0xFFFFFFFF;
+    emit("Unload registry watchdog armed");
+    emit("Unload watchdog start: " + FormatSnapshot());
+    for (;;) {
+        unsigned long long now = __rdtsc();
+        DWORD unload = 0xFFFFFFFF, kstop = 0xFFFFFFFF;
+        ReadRegDword(L"AuxiliaryDriverUnloadStage", &unload);
+        ReadRegDword(L"AuxiliaryKHookStopStage", &kstop);
+        bool changed = (unload != lastUnload || kstop != lastKstop);
+        if (changed || (now - lastEmit) > cyclesPerSecond / 2) {
+            char head[160];
+            double elapsed = double(now - start) / double(cyclesPerSecond);
+            std::snprintf(head, sizeof(head), "Unload diag t=%.1fs ", elapsed);
+            emit(std::string(head) + FormatSnapshot());
+            lastEmit = now;
+            lastUnload = unload;
+            lastKstop = kstop;
+        }
+        if (unload == 3) {
+            emit("Unload watchdog: driver unload stage 3 reached");
+            if (logFile) std::fclose(logFile);
+            return 0;
+        }
+        unsigned long long timeoutCycles = (unsigned long long)timeoutSeconds * cyclesPerSecond;
+        if (now - start > timeoutCycles) {
+            emit("Unload watchdog TIMEOUT after bounded wait: " + FormatSnapshot());
+            if (logFile) std::fclose(logFile);
+            return 124;
+        }
+        for (volatile int spin = 0; spin < 5000; ++spin) {}
+        SwitchToThread();
+    }
+}
+
 static bool SendAux(DWORD code, void* input = nullptr, DWORD inputSize = 0) {
     HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -249,6 +296,11 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const DWORD pid = GetCurrentProcessId();
     const char* test = argc > 1 ? argv[1] : "all";
+    if (std::strcmp(test, "watch-unload-reg") == 0) {
+        int timeout = argc > 2 ? std::atoi(argv[2]) : 30;
+        const char* logPath = argc > 3 ? argv[3] : nullptr;
+        return WatchUnloadRegistry(timeout, logPath);
+    }
     if (std::strcmp(test, "watch-unload") == 0) {
         if (argc < 3) { std::fprintf(stderr, "watch-unload requires sc process id\n"); return 2; }
         DWORD scPid = (DWORD)std::strtoul(argv[2], nullptr, 10);
