@@ -219,6 +219,14 @@ static ULONG_PTR g_LockCandidate1 = 0;
 static ULONG_PTR g_LockCandidate2 = 0;
 static ULONG g_LockCandidateCount = 0;
 static ULONGLONG g_LockValueAtInit = 0;
+static ULONG_PTR g_NtBase = 0;
+static ULONG g_NtSize = 0;
+static ULONG g_RawLeaCount = 0;
+static ULONG_PTR g_RawLea1 = 0;
+static ULONG_PTR g_RawLea2 = 0;
+static ULONG g_RawLea1Flags = 0;
+static ULONG g_RawLea2Flags = 0;
+static ULONGLONG g_FunctionBytes[8] = {};
 
 static BOOLEAN AuxGetNtoskrnlRange(PULONG_PTR Base, PULONG Size)
 {
@@ -305,11 +313,15 @@ static PVOID AuxFindPspActiveProcessLock(void)
     ULONG ntSize = 0;
     if (!AuxGetNtoskrnlRange(&ntBase, &ntSize))
         return NULL;
+    g_NtBase = ntBase;
+    g_NtSize = ntSize;
 
     UNICODE_STRING routineName = RTL_CONSTANT_STRING(L"PsGetNextProcess");
     PUCHAR fn = (PUCHAR)MmGetSystemRoutineAddress(&routineName);
     if (!fn)
         return NULL;
+    for (ULONG i = 0; i < 8; i++)
+        g_FunctionBytes[i] = *(volatile ULONGLONG*)(fn + i * 8);
 
     PVOID candidate = NULL;
     for (ULONG offset = 0; offset < 192;)
@@ -324,6 +336,13 @@ static PVOID AuxFindPspActiveProcessLock(void)
             PVOID target = (PVOID)((PUCHAR)fn + offset + instruction.len +
                                    (LONG)instruction.disp.disp32);
             ULONG_PTR address = (ULONG_PTR)target;
+            ULONG flags = 0;
+            if (address >= ntBase && address < ntBase + ntSize) flags |= 1;
+            if (AuxIsWritableImageAddress(ntBase, ntSize, address)) flags |= 2;
+            if ((address & (sizeof(ULONG_PTR) - 1)) == 0) flags |= 4;
+            if (g_RawLeaCount == 0) { g_RawLea1 = address; g_RawLea1Flags = flags; }
+            else if (g_RawLeaCount == 1) { g_RawLea2 = address; g_RawLea2Flags = flags; }
+            g_RawLeaCount++;
             if (AuxIsWritableImageAddress(ntBase, ntSize, address) &&
                 (address & (sizeof(ULONG_PTR) - 1)) == 0)
             {
@@ -1157,6 +1176,15 @@ static NTSTATUS AuxIoctlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             if (g_OffsetActiveProcessLinks < 0)
                 g_OffsetActiveProcessLinks = AuxFindActiveProcessLinksOffset();
             diag.LinksOffset = g_OffsetActiveProcessLinks;
+            diag.RawLeaCount = g_RawLeaCount;
+            diag.RawLea1Flags = g_RawLea1Flags;
+            diag.RawLea2Flags = g_RawLea2Flags;
+            diag.RawLea1 = g_RawLea1;
+            diag.RawLea2 = g_RawLea2;
+            diag.NtBase = g_NtBase;
+            diag.NtSize = g_NtSize;
+            for (ULONG i = 0; i < 8; i++)
+                diag.FunctionBytes[i] = g_FunctionBytes[i];
             *(PAUX_DKOM_DIAG)Irp->AssociatedIrp.SystemBuffer = diag;
             info = sizeof(diag);
         }

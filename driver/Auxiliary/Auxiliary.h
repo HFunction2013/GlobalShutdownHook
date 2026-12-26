@@ -53,6 +53,14 @@ typedef struct _AUX_DKOM_DIAG {
     ULONG CandidateCount;
     ULONG LockReady;
     LONG LinksOffset;
+    ULONG RawLeaCount;
+    ULONG RawLea1Flags;
+    ULONG RawLea2Flags;
+    ULONGLONG RawLea1;
+    ULONGLONG RawLea2;
+    ULONGLONG NtBase;
+    ULONGLONG NtSize;
+    ULONGLONG FunctionBytes[8];
 } AUX_DKOM_DIAG, *PAUX_DKOM_DIAG;
 #ifdef __cplusplus
 }

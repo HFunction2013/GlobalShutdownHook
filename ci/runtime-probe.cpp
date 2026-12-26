@@ -208,6 +208,16 @@ static bool QueryDkomDiag() {
     LogIssue(15, "DKOM diag ok=%d error=%lu ready=%lu lock=%llX value=%llX candidates=%lu c1=%llX c2=%llX linksOffset=%ld",
                 ok, error, diag.LockReady, diag.LockAddress, diag.LockValue,
                 diag.CandidateCount, diag.Candidate1, diag.Candidate2, diag.LinksOffset);
+    LogIssue(15, "DKOM resolver rawLea=%lu raw1=%llX flags=%lX raw2=%llX flags=%lX ntBase=%llX ntSize=%llX",
+                diag.RawLeaCount, diag.RawLea1, diag.RawLea1Flags,
+                diag.RawLea2, diag.RawLea2Flags, diag.NtBase, diag.NtSize);
+    {
+        char bbuf[512];
+        int pos = std::snprintf(bbuf, sizeof(bbuf), "DKOM PsGetNextProcess bytes:");
+        for (int i = 0; i < 8 && pos < (int)sizeof(bbuf) - 24; ++i)
+            pos += std::snprintf(bbuf + pos, sizeof(bbuf) - pos, " %016llX", diag.FunctionBytes[i]);
+        LogIssue(15, "%s", bbuf);
+    }
     return ok != FALSE;
 }
 
