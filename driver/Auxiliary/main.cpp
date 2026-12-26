@@ -880,7 +880,6 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     PAUX_HIDDEN_PROCESS ExitingRecord = NULL;
     PAUX_HIDDEN_PROCESS* Link;
     PEPROCESS ExitingProcess = NULL;
-    BOOLEAN exitReference = FALSE;
     BOOLEAN listLocked = FALSE;
     UNREFERENCED_PARAMETER(ParentId);
 
@@ -899,11 +898,15 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     }
     if (g_HiddenProcesses && g_PspActiveProcessLock)
     {
-        /* Resolve the exiting process explicitly instead of assuming the
-         * notification runs in the exiting process context. */
-        if (!ExitingProcess &&
-            NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &ExitingProcess)))
-            exitReference = TRUE;
+        /* Do not call PsLookupProcessByProcessId from the process-exit
+         * notification: that can deadlock against the process teardown path.
+         * The kernel invokes this callback in the exiting process context. */
+        if (!ExitingProcess)
+        {
+            ExitingProcess = IoGetCurrentProcess();
+            if (PsGetProcessId(ExitingProcess) != ProcessId)
+                ExitingProcess = NULL;
+        }
         listLocked = AuxLockActiveProcessList();
         if (listLocked)
         {
@@ -947,8 +950,6 @@ static VOID NTAPI AuxProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Cr
     }
     AuxUnlockHiddenProcesses();
 
-    if (exitReference)
-        ObDereferenceObject(ExitingProcess);
     if (ExitingRecord)
     {
         ObDereferenceObject(ExitingRecord->Process);
