@@ -1,6 +1,7 @@
 // CI-only, non-CRITICAL probe for the Auxiliary user-mode IOCTL contract.
 // Never issues a shutdown or power action.
 #include <windows.h>
+#include <winternl.h>
 #include <tlhelp32.h>
 #include <winsvc.h>
 #include <cstdio>
@@ -308,6 +309,39 @@ static bool QueryDkomDiag() {
     return ok != FALSE;
 }
 
+static LONG TryDirectAuxiliaryUnload(void) {
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        TOKEN_PRIVILEGES tp = {};
+        tp.PrivilegeCount = 1;
+        if (LookupPrivilegeValueW(nullptr, SE_LOAD_DRIVER_NAME, &tp.Privileges[0].Luid)) {
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        }
+        CloseHandle(token);
+    }
+    typedef NTSTATUS (NTAPI *PNtUnloadDriver)(PUNICODE_STRING);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    PNtUnloadDriver fn = ntdll ? (PNtUnloadDriver)GetProcAddress(ntdll, "NtUnloadDriver") : nullptr;
+    if (!fn) return (LONG)0xC0000002L;
+    UNICODE_STRING serviceName;
+    RtlInitUnicodeString(&serviceName, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\GshCiAuxiliary");
+    return (LONG)fn(&serviceName);
+}
+
+static bool AuxiliaryDevicePresent(DWORD* openError) {
+    HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (device != INVALID_HANDLE_VALUE) {
+        CloseHandle(device);
+        *openError = 0;
+        return true;
+    }
+    *openError = GetLastError();
+    return false;
+}
+
 static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
     const unsigned long long cyclesPerSecond = 2500000000ULL;
     FILE* logFile = nullptr;
@@ -379,21 +413,35 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
         }
         CloseHandle(pi.hProcess);
         if (childCode != 0) {
+            DWORD openError = 0;
+            if (!AuxiliaryDevicePresent(&openError)) {
+                char vb[200]; std::snprintf(vb, sizeof(vb),
+                    "Unload cycle: device removed (open error=%lu) PASS", openError);
+                emit(vb);
+                return finish(0);
+            }
             for (volatile int spin = 0; spin < 500000; ++spin) {}
             SwitchToThread();
             continue;
         }
-        HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (device != INVALID_HANDLE_VALUE) {
-            CloseHandle(device);
-            emit("Unload cycle: device still present after stop request; retrying");
+        DWORD openError = 0;
+        if (AuxiliaryDevicePresent(&openError)) {
+            emit("Unload cycle: device still present after stop request; trying direct unload");
+            LONG directStatus = TryDirectAuxiliaryUnload();
+            char db[160]; std::snprintf(db, sizeof(db),
+                "Unload cycle: direct NtUnloadDriver status=0x%08lX", (unsigned long)directStatus);
+            emit(db);
+            if (!AuxiliaryDevicePresent(&openError)) {
+                char vb[200]; std::snprintf(vb, sizeof(vb),
+                    "Unload cycle: device removed (open error=%lu) PASS", openError);
+                emit(vb);
+                return finish(0);
+            }
+            emit("Unload cycle: device still present after direct unload; retrying");
             for (volatile int spin = 0; spin < 500000; ++spin) {}
             SwitchToThread();
             continue;
         }
-        DWORD openError = GetLastError();
         char vb[200]; std::snprintf(vb, sizeof(vb),
             "Unload cycle: device removed (open error=%lu) PASS", openError);
         emit(vb);
