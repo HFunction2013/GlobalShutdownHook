@@ -714,27 +714,23 @@ if (!m_HalpOriginalCounterPatched)
         bool Stop()
         {
                 RecordStopStage(1);
-                m_Stopping = true;
                 m_DetectThreadStatus = false;
+                bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
+                                   NT_SUCCESS(EventTraceControl(EtwpStartTrace));
                 RecordStopStage(2);
-                bool bResult = NT_SUCCESS(EventTraceControl(EtwpUpdateTrace, false));
-                if (!bResult)
-                {
-                        bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace));
-                        if (bResult)
-                                EventTraceControl(EtwpStartTrace);
-                }
-                /* Let in-flight ETW timestamp calls drain before clock hooks restored. */
-                { unsigned long long s = __rdtsc(); while ((__rdtsc() - s) < 300000000ULL) { YieldProcessor(); } }
                 if (m_GetCpuClock && m_GetCpuClockPatched)
                 {
                         *m_GetCpuClock = (void*)m_OriginalGetCpuClock;
                         m_GetCpuClockPatched = false;
                 }
                 RecordStopStage(3);
-                { unsigned long long s = __rdtsc(); while ((__rdtsc() - s) < 100000000ULL) { YieldProcessor(); } }
                 if (m_BuildNumber > 18363)
                 {
+                        if (m_HvlpGetReferenceTimeUsingTscPage && m_HvlpRefTimePatched && m_OriginalHvlpGetReferenceTimeUsingTscPage == 0)
+                        {
+                                *((unsigned long long*)m_HvlpGetReferenceTimeUsingTscPage) = m_OriginalHvlpGetReferenceTimeUsingTscPage;
+                                m_HvlpRefTimePatched = false;
+                        }
                         if (m_HvlGetQpcBias && m_HvlGetQpcBiasPatched)
                         {
                                 *((unsigned long long*)m_HvlGetQpcBias) = (unsigned long long)m_OriginalHvlGetQpcBias;
@@ -742,6 +738,7 @@ if (!m_HalpOriginalCounterPatched)
                         }
                 }
                 RecordStopStage(4);
+                m_Stopping = true;
                 return bResult;
         }
 
