@@ -302,6 +302,14 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const DWORD pid = GetCurrentProcessId();
     const char* test = argc > 1 ? argv[1] : "all";
+    if (std::strcmp(test, "spin-wait") == 0) {
+        int seconds = argc > 2 ? std::atoi(argv[2]) : 5;
+        unsigned long long cycles = (unsigned long long)seconds * 2500000000ULL;
+        unsigned long long start = __rdtsc();
+        while ((__rdtsc() - start) < cycles) { for (volatile int spin = 0; spin < 10000; ++spin) {} SwitchToThread(); }
+        std::printf("spin-wait done\n");
+        return 0;
+    }
     if (std::strcmp(test, "watch-unload-reg") == 0) {
         int timeout = argc > 2 ? std::atoi(argv[2]) : 30;
         const char* logPath = argc > 3 ? argv[3] : nullptr;
