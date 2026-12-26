@@ -235,6 +235,7 @@ namespace KHook
                 {
                         // 线程常用休眠
                         KUtils::Sleep(1000);
+                        if (!m_DetectThreadStatus) break;
                         static volatile LONG s_HookDetectTicks = 0;
                         LONG hookTick = InterlockedIncrement(&s_HookDetectTicks);
                         AuxHookWriteDiag(L"AuxHookDetectTicks", (unsigned long long)hookTick);
@@ -713,38 +714,8 @@ if (!m_HalpOriginalCounterPatched)
                 m_Stopping = true;
                 m_DetectThreadStatus = false;
 
-                bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) && NT_SUCCESS(EventTraceControl(EtwpStartTrace));
                 RecordStopStage(2);
                 DbgPrintEx(0, 0, "[%s] Enter... \n", __FUNCTION__);
-
-                // Wait for the detect thread while the hooks are still installed:
-                // the thread may execute one last KeQueryPerformanceCounter before
-                // it observes m_DetectThreadStatus == false. Restoring first would
-                // let it re-enter a partially restored clock path.
-                if (m_DetectThreadObject)
-                {
-                        RecordStopStage(5);
-                        DbgPrintEx(0, 0, "[%s] Wait For Detect Thread Termination \n", __FUNCTION__);
-                        KeWaitForSingleObject(m_DetectThreadObject, Executive, KernelMode, false, NULL);
-                        UNICODE_STRING usObfDereferenceObject = RTL_CONSTANT_STRING(L"ObfDereferenceObject");
-                        ObfDereferenceObjectPtr fnObfDereferenceObject = (ObfDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObfDereferenceObject);
-                        if (fnObfDereferenceObject)
-                        {
-                                fnObfDereferenceObject(m_DetectThreadObject);
-                        }
-                        else
-                        {
-                                UNICODE_STRING usObDereferenceObject = RTL_CONSTANT_STRING(L"ObDereferenceObject");
-                                ObDereferenceObjectPtr fnObDereferenceObject = (ObDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObDereferenceObject);
-                                if (fnObDereferenceObject)
-                                {
-                                        fnObDereferenceObject(m_DetectThreadObject);
-                                }
-                        }
-                        m_DetectThreadObject = NULL;
-                        RecordStopStage(6);
-                        DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
-                }
 
                 if (m_GetCpuClock && m_GetCpuClockPatched)
                 {
@@ -829,6 +800,40 @@ if (!m_HalpOriginalCounterPatched)
                                 m_HvlpRefTimePatched = false;
                                 DbgPrintEx(0, 0, "[%s] Restore HvlpGetReferenceTimeUsingTscPage Value is 0x%llX \n", __FUNCTION__, m_OriginalHvlpGetReferenceTimeUsingTscPage);
                         }
+                }
+                if (m_DetectThreadObject)
+                {
+                        RecordStopStage(5);
+                        DbgPrintEx(0, 0, "[%s] Wait For Detect Thread Termination \n", __FUNCTION__);
+                        KeWaitForSingleObject(m_DetectThreadObject, Executive, KernelMode, false, NULL);
+                        UNICODE_STRING usObfDereferenceObject = RTL_CONSTANT_STRING(L"ObfDereferenceObject");
+                        ObfDereferenceObjectPtr fnObfDereferenceObject = (ObfDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObfDereferenceObject);
+                        if (fnObfDereferenceObject)
+                        {
+                                fnObfDereferenceObject(m_DetectThreadObject);
+                        }
+                        else
+                        {
+                                UNICODE_STRING usObDereferenceObject = RTL_CONSTANT_STRING(L"ObDereferenceObject");
+                                ObDereferenceObjectPtr fnObDereferenceObject = (ObDereferenceObjectPtr)MmGetSystemRoutineAddress(&usObDereferenceObject);
+                                if (fnObDereferenceObject)
+                                {
+                                        fnObDereferenceObject(m_DetectThreadObject);
+                                }
+                        }
+                        m_DetectThreadObject = NULL;
+                        RecordStopStage(6);
+                        DbgPrintEx(0, 0, "[%s] Detect Thread Terminated \n", __FUNCTION__);
+                }
+
+                /* Hooks are fully restored now; disable syscall ETW logging.
+                 * Prefer clearing EnableFlags because stopping the logger while
+                 * ETW callbacks are active can deadlock; fall back to stop/start. */
+                bool bResult = NT_SUCCESS(EventTraceControl(EtwpUpdateTrace));
+                if (!bResult)
+                {
+                        bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
+                                  NT_SUCCESS(EventTraceControl(EtwpStartTrace));
                 }
                 RecordStopStage(4);
 
