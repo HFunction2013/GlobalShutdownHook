@@ -9,6 +9,7 @@ namespace KHook
         void* m_SystemCallTable = nullptr;
         volatile bool m_DetectThreadStatus = true;
         volatile bool m_Stopping = false;
+        volatile bool m_Stopped = false;
         volatile LONG m_ActiveCallbacks = 0;
         void* m_EtwpDebuggerData = nullptr;
         void* m_CkclWmiLoggerContext = nullptr;
@@ -561,6 +562,7 @@ if (!m_HalpOriginalCounterPatched)
         bool Start()
         {
                 m_Stopping = false;
+                m_Stopped = false;
                 if (!m_InfinityCallback) return false;
 
                 // ÎÞÐ§Ö¸Õë
@@ -716,6 +718,7 @@ if (!m_HalpOriginalCounterPatched)
         // Í£Ö¹ï¿½ï¿½ï¿½ï¿½ï¿½ß³ï¿½
         bool Stop()
         {
+                if (m_Stopped) return true;
                 RecordStopStage(1);
                 m_DetectThreadStatus = false;
                 bool bResult = NT_SUCCESS(EventTraceControl(EtwpStopTrace)) &&
@@ -769,6 +772,7 @@ if (!m_HalpOriginalCounterPatched)
                         m_QpcPointer = NULL;
                         m_QpcMdl = NULL;
                 }
+                m_Stopped = true;
                 return bResult;
         }
 

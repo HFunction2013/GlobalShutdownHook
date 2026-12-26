@@ -317,6 +317,10 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
         std::fflush(stdout);
         if (logFile) { std::fprintf(logFile, "%s\n", line.c_str()); std::fflush(logFile); }
     };
+    auto finish = [&](int code) {
+        if (logFile) { std::fclose(logFile); logFile = nullptr; }
+        return code;
+    };
     emit("Unload cycle: start");
     /* Never call ControlService on this thread and never read the registry from
      * the polling loop: a hung DriverUnload may hold the registry lock, and a
@@ -325,51 +329,78 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
     wchar_t cmd[] = L"sc.exe stop GshCiAuxiliary";
-    BOOL launched = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE,
-                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    if (!launched) {
-        char b[128]; std::snprintf(b, sizeof(b), "Unload cycle: CreateProcess sc failed err=%lu", GetLastError());
-        emit(b); if (logFile) std::fclose(logFile); return 2;
-    }
-    if (pi.hThread) CloseHandle(pi.hThread);
-    emit("Unload cycle: sc stop child launched");
     unsigned long long start = __rdtsc();
-    unsigned long long lastEmit = start;
-    for (;;) {
-        unsigned long long now = __rdtsc();
-        bool childExited = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        char ab[128];
+        std::snprintf(ab, sizeof(ab), "Unload cycle: attempt %d", attempt);
+        emit(ab);
+        PROCESS_INFORMATION pi = {};
+        BOOL launched = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE,
+                                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        if (!launched) {
+            char b[128]; std::snprintf(b, sizeof(b), "Unload cycle: CreateProcess sc failed err=%lu", GetLastError());
+            emit(b); return finish(2);
+        }
+        if (pi.hThread) CloseHandle(pi.hThread);
+        emit("Unload cycle: sc stop child launched");
+        unsigned long long lastEmit = __rdtsc();
         DWORD childCode = 0;
-        if (childExited) GetExitCodeProcess(pi.hProcess, &childCode);
-        if (childExited) {
-            char b[200]; std::snprintf(b, sizeof(b),
-                "Unload cycle: child exited code=%lu elapsed=%.1fs", childCode, double(now - start) / double(cyclesPerSecond));
-            emit(b);
-            CloseHandle(pi.hProcess);
-            if (logFile) std::fclose(logFile);
-            return childCode == 0 ? 0 : 1;
+        bool childExited = false;
+        for (;;) {
+            unsigned long long now = __rdtsc();
+            childExited = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+            if (childExited) GetExitCodeProcess(pi.hProcess, &childCode);
+            if (childExited) {
+                char b[220]; std::snprintf(b, sizeof(b),
+                    "Unload cycle: attempt %d child exited code=%lu elapsed=%.1fs",
+                    attempt, childCode, double(now - start) / double(cyclesPerSecond));
+                emit(b);
+                break;
+            }
+            if ((now - lastEmit) > cyclesPerSecond * 2) {
+                char head[220];
+                double elapsed = double(now - start) / double(cyclesPerSecond);
+                std::snprintf(head, sizeof(head),
+                    "Unload cycle t=%.1fs childExited=0", elapsed);
+                emit(head);
+                lastEmit = now;
+            }
+            if (now - start > (unsigned long long)timeoutSeconds * cyclesPerSecond) {
+                char b[220]; std::snprintf(b, sizeof(b),
+                    "Unload cycle: TIMEOUT childExited=0 elapsed=%.1fs", double(now - start) / double(cyclesPerSecond));
+                emit(b);
+                TerminateProcess(pi.hProcess, 124);
+                CloseHandle(pi.hProcess);
+                return finish(124);
+            }
+            for (volatile int spin = 0; spin < 20000; ++spin) {}
+            SwitchToThread();
         }
-        if ((now - lastEmit) > cyclesPerSecond * 2) {
-            char head[220];
-            double elapsed = double(now - start) / double(cyclesPerSecond);
-            std::snprintf(head, sizeof(head),
-                "Unload cycle t=%.1fs childExited=0", elapsed);
-            emit(head);
-            lastEmit = now;
+        CloseHandle(pi.hProcess);
+        if (childCode != 0) {
+            for (volatile int spin = 0; spin < 500000; ++spin) {}
+            SwitchToThread();
+            continue;
         }
-        if (now - start > (unsigned long long)timeoutSeconds * cyclesPerSecond) {
-            char b[220]; std::snprintf(b, sizeof(b),
-                "Unload cycle: TIMEOUT childExited=0 elapsed=%.1fs", double(now - start) / double(cyclesPerSecond));
-            emit(b);
-            TerminateProcess(pi.hProcess, 124);
-            CloseHandle(pi.hProcess);
-            if (logFile) std::fclose(logFile);
-            return 124;
+        HANDLE device = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (device != INVALID_HANDLE_VALUE) {
+            CloseHandle(device);
+            emit("Unload cycle: device still present after stop request; retrying");
+            for (volatile int spin = 0; spin < 500000; ++spin) {}
+            SwitchToThread();
+            continue;
         }
-        for (volatile int spin = 0; spin < 20000; ++spin) {}
-        SwitchToThread();
+        DWORD openError = GetLastError();
+        char vb[200]; std::snprintf(vb, sizeof(vb),
+            "Unload cycle: device removed (open error=%lu) PASS", openError);
+        emit(vb);
+        return finish(0);
     }
+    emit("Unload cycle: FAIL after retries");
+    return finish(1);
 }
 
 int main(int argc, char** argv) {

@@ -1143,77 +1143,83 @@ static VOID AuxShutdownProcessHiding(VOID)
     g_HiddenProcessesInitialized = FALSE;
 }
 
+static bool AuxUnloadNameMatchesOwnDriver(PUNICODE_STRING DriverServiceName)
+{
+    USHORT len = 0;
+    PWCHAR userBuf = NULL;
+    PWCHAR safeBuf = NULL;
+    bool matched = false;
+
+    if (!DriverServiceName)
+        return false;
+
+    __try
+    {
+        ProbeForRead(DriverServiceName, sizeof(UNICODE_STRING), 1);
+        len = DriverServiceName->Length;
+        userBuf = DriverServiceName->Buffer;
+        if (userBuf && len > 0)
+            ProbeForRead(userBuf, len, 1);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        len = 0;
+        userBuf = NULL;
+    }
+
+    if (userBuf && len > 0)
+    {
+        safeBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, len + sizeof(WCHAR), 'AuxU');
+        if (safeBuf)
+        {
+            RtlZeroMemory(safeBuf, len + sizeof(WCHAR));
+            __try
+            {
+                RtlCopyMemory(safeBuf, userBuf, len);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                ExFreePoolWithTag(safeBuf, 'AuxU');
+                safeBuf = NULL;
+            }
+        }
+        if (safeBuf)
+        {
+            matched = AuxFindSubstring(safeBuf, L"Auxiliary") ||
+                      AuxFindSubstring(safeBuf, L"GlobalShutdownHook");
+            ExFreePoolWithTag(safeBuf, 'AuxU');
+        }
+    }
+    return matched;
+}
+
+static volatile LONG g_SelfUnloadDeferred = 0;
+
 static NTSTATUS NTAPI FakeNtUnloadDriver(PUNICODE_STRING DriverServiceName)
 {
-    /* quitting 状态下放行所有卸载（包括我们自己的驱动） */
+    bool ownDriver = AuxUnloadNameMatchesOwnDriver(DriverServiceName);
     if (g_Quitting)
     {
+        /* Calling NtUnloadDriver from inside the InfinityHook callback would
+         * run DriverUnload on this hook stack and then return into the unloaded
+         * image. Stop the hook and reject this attempt once; a retry from the
+         * caller then reaches the real NtUnloadDriver without interception. */
+        if (ownDriver &&
+            InterlockedCompareExchange(&g_SelfUnloadDeferred, 1, 0) == 0)
+        {
+            DbgPrintEx(0, 0, "[Auxiliary] Deferring self unload: stopping hook first\n");
+            KHook::Stop();
+            InterlockedIncrement(&g_BlockedCount);
+            return STATUS_RETRY;
+        }
         return ((NtUnloadDriver_t)g_OriginalNtUnloadDriver)(DriverServiceName);
     }
-    /* 只阻止卸载我们自己的两个驱动: Auxiliary.sys 和 GlobalShutdownHook.sys */
-    if (DriverServiceName)
+    if (ownDriver)
     {
-        USHORT len = 0;
-        PWCHAR userBuf = NULL;
-        PWCHAR safeBuf = NULL;
-        bool blocked = false;
-
-        /* BUG1修复: 用 __try/__except 安全访问用户态 UNICODE_STRING，避免 TOCTOU */
-        __try
-        {
-            ProbeForRead(DriverServiceName, sizeof(UNICODE_STRING), 1);
-            len = DriverServiceName->Length;
-            userBuf = DriverServiceName->Buffer;
-            if (userBuf && len > 0)
-            {
-                ProbeForRead(userBuf, len, 1);
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            len = 0;
-            userBuf = NULL;
-        }
-
-        if (userBuf && len > 0)
-        {
-            /* 复制到内核缓冲区 */
-            safeBuf = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool, len + sizeof(WCHAR), 'AuxU');
-            if (safeBuf)
-            {
-                RtlZeroMemory(safeBuf, len + sizeof(WCHAR));
-                __try
-                {
-                    RtlCopyMemory(safeBuf, userBuf, len);
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER)
-                {
-                    ExFreePoolWithTag(safeBuf, 'AuxU');
-                    safeBuf = NULL;
-                }
-            }
-
-            if (safeBuf)
-            {
-                /* BUG2修复: 使用自定义宽字符串查找，不依赖 CRT wcsstr */
-                if (AuxFindSubstring(safeBuf, L"Auxiliary") ||
-                    AuxFindSubstring(safeBuf, L"GlobalShutdownHook"))
-                {
-                    blocked = true;
-                    InterlockedIncrement(&g_BlockedCount);
-                    DbgPrintEx(0, 0, "[Auxiliary] Blocked NtUnloadDriver\n");
-                }
-                ExFreePoolWithTag(safeBuf, 'AuxU');
-            }
-        }
-
-        if (blocked)
-        {
-            return STATUS_ACCESS_DENIED;
-        }
+        InterlockedIncrement(&g_BlockedCount);
+        DbgPrintEx(0, 0, "[Auxiliary] Blocked NtUnloadDriver\n");
+        return STATUS_ACCESS_DENIED;
     }
-
-    /* 其他驱动正常卸载 */
     return ((NtUnloadDriver_t)g_OriginalNtUnloadDriver)(DriverServiceName);
 }
 
