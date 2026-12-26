@@ -131,45 +131,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Start unload watchdog
-        if: matrix.scenario == 'unload'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $watch = @'
-          $out = "$env:WATCH_OUT"
-          $gh = "$env:WATCH_GH"
-          $last = ""
-          $start = Get-Date
-          while (((Get-Date) - $start).TotalSeconds -lt 150) {
-            $u = ""
-            $k = ""
-            try {
-              $props = Get-ItemProperty 'HKLM:\SOFTWARE\GlobalShutdownHook' -ErrorAction Stop
-              $u = [string]$props.AuxiliaryDriverUnloadStage
-              $k = [string]$props.AuxiliaryKHookStopStage
-            } catch { $u = "err"; $k = "err" }
-            $prog = ""
-            try { $prog = (Get-Content "$out\unload-watchdog.txt" -Tail 2 -ErrorAction Stop) -join " | " } catch { $prog = "nolog" }
-            $line = "watch u=$u k=$k prog=$prog"
-            $sec = [int]((Get-Date) - $start).TotalSeconds
-            if ($line -ne $last -or ($sec % 10) -eq 0) {
-              $body = "watch t=$sec u=$u k=$k prog=$prog"
-              & $gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body $body | Out-Null
-              $last = $line
-            }
-            Start-Sleep -Milliseconds 2000
-          }
-          '@
-          $watchPath = "$out/watch.ps1"
-          $watch | Set-Content -Path $watchPath -Encoding UTF8
-          $env:WATCH_OUT = $out
-          $env:WATCH_GH = (Get-Command gh.exe).Source
-          Start-Process pwsh -ArgumentList @('-NoProfile','-File',$watchPath) -WindowStyle Hidden
-
       - name: Diagnose Auxiliary unload stage after QUITTING
         if: matrix.scenario == 'unload'
         shell: pwsh
@@ -180,6 +141,35 @@ jobs:
           $env:GH_EXE = (Get-Command gh.exe).Source
           $out = "$env:GITHUB_WORKSPACE/runtime-smoke-auxiliary-probe/unload"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $watch = @'
+          $out = "$env:WATCH_OUT"
+          $gh = "$env:WATCH_GH"
+          $last = ""
+          $start = Get-Date
+          while (((Get-Date) - $start).TotalSeconds -lt 120) {
+            $u = "err"
+            $k = "err"
+            try {
+              $props = Get-ItemProperty 'HKLM:\SOFTWARE\GlobalShutdownHook' -ErrorAction Stop
+              $u = [string]$props.AuxiliaryDriverUnloadStage
+              $k = [string]$props.AuxiliaryKHookStopStage
+            } catch { }
+            $prog = "nolog"
+            try { $prog = (Get-Content "$out\unload-watchdog.txt" -Tail 2 -ErrorAction Stop) -join " | " } catch { }
+            $sec = [int]((Get-Date) - $start).TotalSeconds
+            $body = "watch t=$sec u=$u k=$k prog=$prog"
+            if ($body -ne $last -or ($sec % 5) -eq 0) {
+              & $gh issue comment 13 --repo HFunction2013/GlobalShutdownHook --body $body | Out-Null
+              $last = $body
+            }
+            Start-Sleep -Milliseconds 2000
+          }
+          '@
+          $watchPath = "$out/watch.ps1"
+          $watch | Set-Content -Path $watchPath -Encoding UTF8
+          $env:WATCH_OUT = $out
+          $env:WATCH_GH = (Get-Command gh.exe).Source
+          Start-Process pwsh -ArgumentList @('-NoProfile','-File',$watchPath) -WindowStyle Hidden
           & "$env:GITHUB_WORKSPACE/bin/x64/Release/RuntimeProbe.exe" unload-cycle 30 "$out\unload-watchdog.txt"
           $code = $LASTEXITCODE
           "Unload validation: unload-cycle exit=$code" | Set-Content -Path "$out/markers.txt"
