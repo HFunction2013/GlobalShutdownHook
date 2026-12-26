@@ -63,7 +63,7 @@ jobs:
       - name: Load and query test-signed GSH only
         if: matrix.scenario == 'unload'
         shell: pwsh
-        run: ./ci/runtime-smoke.ps1 -OnlyDriver GlobalShutdownHook -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-gsh"
+        run: ./ci/runtime-smoke.ps1 -OnlyDriver GlobalShutdownHook -LoadOnly -BinaryDirectory "$env:GITHUB_WORKSPACE/bin/x64/Release" -ResultDirectory "$env:GITHUB_WORKSPACE/runtime-smoke-gsh"
 
       - name: Validate GSH password gates
         if: matrix.scenario == 'unload'
