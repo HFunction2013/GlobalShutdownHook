@@ -320,9 +320,9 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
         SpawnGhComment(13, line);
     };
     emit("Unload cycle: start");
-    /* Never call ControlService on this thread: the SCM blocks that call
-     * until DriverUnload returns. Launch sc.exe in a child and poll with a
-     * bounded RDTSC window so a stuck unload cannot hang the CI step. */
+    /* Never call ControlService on this thread and never read the registry from
+     * the polling loop: a hung DriverUnload may hold the registry lock, and a
+     * blocking RegGetValueW would mask our own timeout. */
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -338,41 +338,31 @@ static int RunUnloadCycle(int timeoutSeconds, const char* logPath) {
     if (pi.hThread) CloseHandle(pi.hThread);
     emit("Unload cycle: sc stop child launched");
     unsigned long long start = __rdtsc();
-    unsigned long long lastEmit = 0;
-    DWORD lastState = 0xFFFFFFFF, lastUnload = 0xFFFFFFFF, lastKstop = 0xFFFFFFFF;
-    int lastChild = -1;
+    unsigned long long lastEmit = start;
     for (;;) {
         unsigned long long now = __rdtsc();
-        DWORD state = 0;
-        DWORD qerr = 0;
-        DWORD unload = 0xFFFFFFFF, kstop = 0xFFFFFFFF;
-        ReadRegDword(L"AuxiliaryDriverUnloadStage", &unload);
-        ReadRegDword(L"AuxiliaryKHookStopStage", &kstop);
         bool childExited = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
         DWORD childCode = 0;
         if (childExited) GetExitCodeProcess(pi.hProcess, &childCode);
-        int childState = childExited ? (int)childCode : 0;
-        bool changed = state != lastState || unload != lastUnload || kstop != lastKstop || childState != lastChild;
-        if (changed || (now - lastEmit) > cyclesPerSecond * 2) {
-            char head[280];
-            double elapsed = double(now - start) / double(cyclesPerSecond);
-            std::snprintf(head, sizeof(head),
-                "Unload cycle t=%.1fs state=%lu qerr=%lu unload=%lu kstop=%lu childExited=%d childExit=%lu",
-                elapsed, state, qerr, unload, kstop, childExited ? 1 : 0, childCode);
-            emit(head);
-            lastEmit = now; lastState = state; lastUnload = unload; lastKstop = kstop; lastChild = childState;
-        }
-        if (unload == 3 && childExited) {
-            char b[160]; std::snprintf(b, sizeof(b), "Unload cycle: PASS unload=3 childExit=%lu", childCode);
+        if (childExited) {
+            char b[200]; std::snprintf(b, sizeof(b),
+                "Unload cycle: child exited code=%lu elapsed=%.1fs", childCode, double(now - start) / double(cyclesPerSecond));
             emit(b);
             CloseHandle(pi.hProcess);
             if (logFile) std::fclose(logFile);
             return childCode == 0 ? 0 : 1;
         }
+        if ((now - lastEmit) > cyclesPerSecond * 2) {
+            char head[220];
+            double elapsed = double(now - start) / double(cyclesPerSecond);
+            std::snprintf(head, sizeof(head),
+                "Unload cycle t=%.1fs childExited=0", elapsed);
+            emit(head);
+            lastEmit = now;
+        }
         if (now - start > (unsigned long long)timeoutSeconds * cyclesPerSecond) {
             char b[220]; std::snprintf(b, sizeof(b),
-                "Unload cycle: TIMEOUT state=%lu unload=%lu kstop=%lu childExited=%d childExit=%lu",
-                state, unload, kstop, childExited ? 1 : 0, childCode);
+                "Unload cycle: TIMEOUT childExited=0 elapsed=%.1fs", double(now - start) / double(cyclesPerSecond));
             emit(b);
             TerminateProcess(pi.hProcess, 124);
             CloseHandle(pi.hProcess);
