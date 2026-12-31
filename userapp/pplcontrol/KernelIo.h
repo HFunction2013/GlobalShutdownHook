@@ -3,13 +3,13 @@
 #include "common.h"
 
 /* Embedded PPLControl backend.
- * The original RTCore64.sys IOCTL transport is intentionally gone; all kernel
+ * No external kernel I/O driver is used; all kernel
  * reads/writes go through the persistent GIO (gdrv) BYOVD bridge instead. */
-class RTCore
+class KernelIo
 {
 public:
-	RTCore();
-	~RTCore();
+	KernelIo();
+	~KernelIo();
 	BOOL Read8(ULONG_PTR Address, PBYTE Value);
 	BOOL Read16(ULONG_PTR Address, PWORD Value);
 	BOOL Read32(ULONG_PTR Address, PDWORD Value);

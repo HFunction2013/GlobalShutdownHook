@@ -5,6 +5,19 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
+function Get-UiaText {
+    param([System.Windows.Automation.AutomationElement]$Element)
+    try {
+        $vp = $Element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        return $vp.Current.Value
+    } catch {}
+    try {
+        $tp = $Element.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+        return $tp.DocumentRange.GetText(-1)
+    } catch {}
+    return $Element.Current.Name
+}
+
 function Wait-Element {
     param([System.Windows.Automation.AutomationElement]$Root,
           [System.Windows.Automation.Condition]$Condition,
@@ -96,8 +109,7 @@ try {
         foreach ($el in $all) { Write-Host ("  UIA: {0} name='{1}' id='{2}' class='{3}'" -f $el.Current.ControlType.ProgrammaticName, $el.Current.Name, $el.Current.AutomationId, $el.Current.ClassName) }
         throw 'Main output edit not found'
     }
-    $outVp = $mainEdit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $text = $outVp.Current.Value
+    $text = Get-UiaText -Element $mainEdit
     Write-Host "Output after modal OK: $text"
     if ($text -notmatch '\[SELFTEST\] dialog result=1 value=hello-uia') {
         throw "Modal dialog test did not complete correctly; output: $text"
@@ -111,7 +123,7 @@ try {
     if ($null -eq $status) { throw 'Status button not found' }
     $status.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 500
-    $text2 = $outVp.Current.Value
+    $text2 = Get-UiaText -Element $mainEdit
     if ($text2 -notmatch '\[ERROR\] Driver not loaded') {
         throw "Status button Invoke did not reach handler; output: $text2"
     }

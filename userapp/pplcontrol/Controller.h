@@ -1,6 +1,6 @@
 #pragma once
 
-#include "RTCore.h"
+#include "KernelIo.h"
 #include "OffsetFinder.h"
 #include "Utils.h"
 
@@ -24,7 +24,7 @@ class Controller
 {
 public:
 	Controller();
-	Controller(RTCore* rtc, OffsetFinder* of);
+	Controller(KernelIo* rtc, OffsetFinder* of);
 	BOOL ListProtectedProcesses();
 	BOOL GetProcessProtection(DWORD Pid);
 	BOOL SetProcessProtection(DWORD Pid, LPCWSTR ProtectionLevel, LPCWSTR SignerType);
@@ -34,7 +34,7 @@ public:
 	BOOL UnprotectProcess(DWORD Pid);
 
 private:
-	RTCore* _rtc;
+	KernelIo* _rtc;
 	OffsetFinder* _of;
 
 private:

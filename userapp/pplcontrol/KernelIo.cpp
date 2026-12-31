@@ -1,17 +1,17 @@
-#include "RTCore.h"
+#include "KernelIo.h"
 
 extern "C" int GdrvReadKernel(unsigned long long Address, void* Buffer, unsigned long Size);
 extern "C" int GdrvWriteKernel(unsigned long long Address, const void* Buffer, unsigned long Size);
 
-RTCore::RTCore()
+KernelIo::KernelIo()
 {
 }
 
-RTCore::~RTCore()
+KernelIo::~KernelIo()
 {
 }
 
-BOOL RTCore::Read8(ULONG_PTR Address, PBYTE Value)
+BOOL KernelIo::Read8(ULONG_PTR Address, PBYTE Value)
 {
 	DWORD dwValue = 0;
 	if (!GdrvReadKernel((unsigned long long)Address, &dwValue, sizeof(dwValue)))
@@ -20,7 +20,7 @@ BOOL RTCore::Read8(ULONG_PTR Address, PBYTE Value)
 	return TRUE;
 }
 
-BOOL RTCore::Read16(ULONG_PTR Address, PWORD Value)
+BOOL KernelIo::Read16(ULONG_PTR Address, PWORD Value)
 {
 	DWORD dwValue = 0;
 	if (!GdrvReadKernel((unsigned long long)Address, &dwValue, sizeof(dwValue)))
@@ -29,12 +29,12 @@ BOOL RTCore::Read16(ULONG_PTR Address, PWORD Value)
 	return TRUE;
 }
 
-BOOL RTCore::Read32(ULONG_PTR Address, PDWORD Value)
+BOOL KernelIo::Read32(ULONG_PTR Address, PDWORD Value)
 {
 	return GdrvReadKernel((unsigned long long)Address, Value, sizeof(*Value)) ? TRUE : FALSE;
 }
 
-BOOL RTCore::Read64(ULONG_PTR Address, PDWORD64 Value)
+BOOL KernelIo::Read64(ULONG_PTR Address, PDWORD64 Value)
 {
 	DWORD64 v = 0;
 	if (!GdrvReadKernel((unsigned long long)Address, &v, sizeof(v)))
@@ -43,27 +43,27 @@ BOOL RTCore::Read64(ULONG_PTR Address, PDWORD64 Value)
 	return TRUE;
 }
 
-BOOL RTCore::ReadPtr(ULONG_PTR Address, PULONG_PTR Value)
+BOOL KernelIo::ReadPtr(ULONG_PTR Address, PULONG_PTR Value)
 {
 	return Read64(Address, Value);
 }
 
-BOOL RTCore::Write8(ULONG_PTR Address, BYTE Value)
+BOOL KernelIo::Write8(ULONG_PTR Address, BYTE Value)
 {
 	return GdrvWriteKernel((unsigned long long)Address, &Value, sizeof(Value)) ? TRUE : FALSE;
 }
 
-BOOL RTCore::Write16(ULONG_PTR Address, WORD Value)
+BOOL KernelIo::Write16(ULONG_PTR Address, WORD Value)
 {
 	return GdrvWriteKernel((unsigned long long)Address, &Value, sizeof(Value)) ? TRUE : FALSE;
 }
 
-BOOL RTCore::Write32(ULONG_PTR Address, DWORD Value)
+BOOL KernelIo::Write32(ULONG_PTR Address, DWORD Value)
 {
 	return GdrvWriteKernel((unsigned long long)Address, &Value, sizeof(Value)) ? TRUE : FALSE;
 }
 
-BOOL RTCore::Write64(ULONG_PTR Address, DWORD64 Value)
+BOOL KernelIo::Write64(ULONG_PTR Address, DWORD64 Value)
 {
 	return GdrvWriteKernel((unsigned long long)Address, &Value, sizeof(Value)) ? TRUE : FALSE;
 }

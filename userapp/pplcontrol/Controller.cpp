@@ -2,13 +2,13 @@
 
 Controller::Controller()
 {
-	_rtc = new RTCore();
+	_rtc = new KernelIo();
 	_of = new OffsetFinder();
 
 	_of->FindAllOffsets();
 }
 
-Controller::Controller(RTCore* rtc, OffsetFinder* of)
+Controller::Controller(KernelIo* rtc, OffsetFinder* of)
 {
     _rtc = rtc;
     _of = of;

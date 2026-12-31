@@ -1,5 +1,5 @@
 #include "OffsetFinder.h"
-#include "RTCore.h"
+#include "KernelIo.h"
 #include "Utils.h"
 extern "C" NTSTATUS MapFileSectionView(PCWCHAR Filename, BOOLEAN ForceDisableAslr, PVOID *ImageBase, PSIZE_T ViewSize);
 extern "C" PVOID GetProcedureAddress(ULONG_PTR DllBase, PCSTR RoutineName);
