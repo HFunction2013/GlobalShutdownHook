@@ -55,8 +55,12 @@ try {
     }
 
     # 2. Modal dialog self-test: wait for visible dialog, set edit via ValuePattern, click OK via InvokePattern.
-    $dlg = Wait-Window -ProcessId $p.Id -Name 'UI Self Test' -TimeoutMs 10000
+    # Owned modal dialogs are nested under their owner in the UIAutomation tree.
+    $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::NameProperty, 'UI Self Test')
+    $dlg = Wait-Element -Root $main -Condition $dlgCond -TimeoutMs 10000
     if ($null -eq $dlg) { throw 'Self-test modal dialog did not become visible' }
+    Write-Host 'Self-test modal dialog found via UIAutomation.'
     $editCond = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
         [System.Windows.Automation.ControlType]::Edit)
