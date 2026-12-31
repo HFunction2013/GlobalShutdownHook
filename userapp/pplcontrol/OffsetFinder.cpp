@@ -1,8 +1,8 @@
 #include "OffsetFinder.h"
 #include "RTCore.h"
 #include "Utils.h"
-extern NTSTATUS MapFileSectionView(PCWCHAR Filename, BOOLEAN ForceDisableAslr, PVOID *ImageBase, PSIZE_T ViewSize);
-extern PVOID GetProcedureAddress(ULONG_PTR DllBase, PCSTR RoutineName);
+extern "C" NTSTATUS MapFileSectionView(PCWCHAR Filename, BOOLEAN ForceDisableAslr, PVOID *ImageBase, PSIZE_T ViewSize);
+extern "C" PVOID GetProcedureAddress(ULONG_PTR DllBase, PCSTR RoutineName);
 extern "C" NTSTATUS NTAPI NtUnmapViewOfSection(HANDLE ProcessHandle, PVOID BaseAddress);
 
 OffsetFinder::OffsetFinder()
