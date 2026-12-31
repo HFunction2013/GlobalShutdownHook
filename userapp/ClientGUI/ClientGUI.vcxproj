@@ -28,15 +28,27 @@
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup><OutDir>$(SolutionDir)bin\$(Platform)\$(Configuration)\</OutDir><IntDir>$(SolutionDir)obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir></PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <ClCompile><WarningLevel>Level3</WarningLevel><SDLCheck>true</SDLCheck><PreprocessorDefinitions>_DEBUG;_WINDOWS;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(SolutionDir)driver;$(SolutionDir)userapp;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
-    <Link><SubSystem>Windows</SubSystem><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalDependencies>advapi32.lib;user32.lib;shlwapi.lib;ntdll.lib;comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <ClCompile><WarningLevel>Level3</WarningLevel><SDLCheck>true</SDLCheck><PreprocessorDefinitions>_DEBUG;_WINDOWS;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='BYOVD'">GSH_VARIANT_BYOVD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='testsigning'">GSH_VARIANT_TESTSIGNING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='testsigning-cer'">GSH_VARIANT_TESTSIGNING_CER;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(SolutionDir)driver;$(SolutionDir)userapp;$(SolutionDir)userapp\pplcontrol;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <Link><SubSystem>Windows</SubSystem><AdditionalManifestFiles>ClientGUI.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalDependencies>advapi32.lib;user32.lib;shlwapi.lib;ntdll.lib;comctl32.lib;crypt32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <ClCompile><WarningLevel>Level3</WarningLevel><FunctionLevelLinking>true</FunctionLevelLinking><IntrinsicFunctions>true</IntrinsicFunctions><SDLCheck>true</SDLCheck><PreprocessorDefinitions>NDEBUG;_WINDOWS;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(SolutionDir)driver;$(SolutionDir)userapp;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
-    <Link><SubSystem>Windows</SubSystem><EnableCOMDATFolding>true</EnableCOMDATFolding><OptimizeReferences>true</OptimizeReferences><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalDependencies>advapi32.lib;user32.lib;shlwapi.lib;ntdll.lib;comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+    <ClCompile><WarningLevel>Level3</WarningLevel><FunctionLevelLinking>true</FunctionLevelLinking><IntrinsicFunctions>true</IntrinsicFunctions><SDLCheck>true</SDLCheck><PreprocessorDefinitions>NDEBUG;_WINDOWS;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='BYOVD'">GSH_VARIANT_BYOVD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='testsigning'">GSH_VARIANT_TESTSIGNING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='testsigning-cer'">GSH_VARIANT_TESTSIGNING_CER;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(SolutionDir)driver;$(SolutionDir)userapp;$(SolutionDir)userapp\pplcontrol;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <Link><SubSystem>Windows</SubSystem><AdditionalManifestFiles>ClientGUI.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles><EnableCOMDATFolding>true</EnableCOMDATFolding><OptimizeReferences>true</OptimizeReferences><GenerateDebugInformation>true</GenerateDebugInformation><AdditionalDependencies>advapi32.lib;user32.lib;shlwapi.lib;ntdll.lib;comctl32.lib;crypt32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="ClientGUI.c" />
+    <ClCompile Include="..\variant_prep.c" />
+    <ClCompile Include="..\ppl_bridge.cpp" />
+    <ClCompile Include="..\pplcontrol\Controller.cpp" />
+    <ClCompile Include="..\pplcontrol\OffsetFinder.cpp" />
+    <ClCompile Include="..\pplcontrol\RTCore.cpp" />
+    <ClCompile Include="..\pplcontrol\Utils.cpp" />
     <ClCompile Include="..\gdrv_bridge.cpp" />
     <ClCompile Include="..\gdrvloader\exploit\swind2.cpp" />
     <ClCompile Include="..\gdrvloader\exploit\pe.cpp" />

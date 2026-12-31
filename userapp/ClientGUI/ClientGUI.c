@@ -37,9 +37,7 @@
 #define BTN_STATE_HOVER    1
 #define BTN_STATE_PRESSED  2
 
-typedef struct {
-    WCHAR text[64]; int id; int state; COLORREF bgColor; BOOL isPrimary; int group;
-} CustomButton;
+#define GUI_BUTTON_COUNT 16
 
 #define ID_BTN_INIT          1001
 #define ID_BTN_QUIT          1002
@@ -63,13 +61,13 @@ typedef struct {
 static HANDLE g_hDriver=INVALID_HANDLE_VALUE, g_hAux=INVALID_HANDLE_VALUE;
 static HWND g_hOutput=NULL, g_hWnd=NULL;
 static HFONT g_hFont=NULL, g_hFontBold=NULL, g_hFontSmall=NULL, g_hFontOutput=NULL;
-static CustomButton g_buttons[16];
-static int g_buttonCount=0;
+static HWND g_btnHwnd[GUI_BUTTON_COUNT];
+static int g_btnId[GUI_BUTTON_COUNT];
+static int g_btnCount=0;
 static BOOL g_bMonitoring=FALSE;
 /* issue #6: DPI awareness, working hover state, cached brushes (no GDI leak). */
 static UINT g_dpi=96;
 static HBRUSH g_hbrBg=NULL, g_hbrSurface=NULL;
-static BOOL g_bMouseTracking=FALSE;
 static int Scale(int v) { return MulDiv(v,(int)g_dpi,96); }
 
 static const char* FunctionIdToString(ULONG id) {
@@ -99,7 +97,7 @@ static const char* StateToString(ULONG state) {
 typedef struct {
     HWND hDlg,hEdit1,hEdit2,hEdit3;
     WCHAR result1[256],result2[256],result3[256];
-    int dialogResult,numFields; BOOL passwordMode;
+    int dialogResult,numFields; BOOL passwordMode; BOOL done;
 } ModalDialog;
 
 static LRESULT CALLBACK ModalDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -140,11 +138,11 @@ static LRESULT CALLBACK ModalDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
             if(dlg->numFields>=1&&dlg->hEdit1) GetWindowTextW(dlg->hEdit1,dlg->result1,256);
             if(dlg->numFields>=2&&dlg->hEdit2) GetWindowTextW(dlg->hEdit2,dlg->result2,256);
             if(dlg->numFields>=3&&dlg->hEdit3) GetWindowTextW(dlg->hEdit3,dlg->result3,256);
-            dlg->dialogResult=DLG_RESULT_OK; EnableWindow(g_hWnd,TRUE); DestroyWindow(hWnd); return 0;
+            dlg->dialogResult=DLG_RESULT_OK; dlg->done=TRUE; EnableWindow(g_hWnd,TRUE); DestroyWindow(hWnd); return 0;
         }
-        if(LOWORD(wParam)==IDCANCEL) { dlg->dialogResult=DLG_RESULT_CANCEL; EnableWindow(g_hWnd,TRUE); DestroyWindow(hWnd); return 0; }
+        if(LOWORD(wParam)==IDCANCEL) { dlg->dialogResult=DLG_RESULT_CANCEL; dlg->done=TRUE; EnableWindow(g_hWnd,TRUE); DestroyWindow(hWnd); return 0; }
         break;
-    case WM_CLOSE: dlg->dialogResult=DLG_RESULT_CANCEL; EnableWindow(g_hWnd,TRUE); DestroyWindow(hWnd); return 0;
+    case WM_CLOSE: dlg->dialogResult=DLG_RESULT_CANCEL; dlg->done=TRUE; EnableWindow(g_hWnd,TRUE); DestroyWindow(hWnd); return 0;
     case WM_PAINT: { PAINTSTRUCT ps; HDC hdc=BeginPaint(hWnd,&ps); RECT rc; GetClientRect(hWnd,&rc);
         HBRUSH hBg=CreateSolidBrush(COLOR_BG); FillRect(hdc,&rc,hBg); DeleteObject(hBg); EndPaint(hWnd,&ps); return 0; }
     }
@@ -163,9 +161,16 @@ static int ShowModalDialog(HINSTANCE hInst, const WCHAR* title, const WCHAR* l1,
     if(l1) wcscpy_s(dlg.result1,256,l1); if(l2) wcscpy_s(dlg.result2,256,l2); if(l3) wcscpy_s(dlg.result3,256,l3);
     int dlgH=60+numFields*58+50;
     EnableWindow(g_hWnd,FALSE);
-    HWND hDlg=CreateWindowW(L"GSHModalDlg",title,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU,CW_USEDEFAULT,CW_USEDEFAULT,340,dlgH,g_hWnd,NULL,hInst,&dlg);
+    HWND hDlg=CreateWindowW(L"GSHModalDlg",title,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,340,dlgH,g_hWnd,NULL,hInst,&dlg);
+    if(!hDlg) { EnableWindow(g_hWnd,TRUE); return DLG_RESULT_CANCEL; }
+    ShowWindow(hDlg,SW_SHOW); SetForegroundWindow(hDlg);
     MSG msg;
-    while(IsWindow(hDlg)&&GetMessageW(&msg,NULL,0,0)) { if(!IsDialogMessageW(hDlg,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
+    /* BUG FIX: stop pumping as soon as OK/Cancel/Close destroys the dialog.
+     * Previously GetMessageW blocked forever after DestroyWindow because no
+     * WM_QUIT was posted for this non-main window. */
+    while(!dlg.done && GetMessageW(&msg,NULL,0,0)) {
+        if(!IsDialogMessageW(hDlg,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
     if(dlg.dialogResult==DLG_RESULT_OK) {
         if(out1&&numFields>=1) wcscpy_s(out1,256,dlg.result1);
         if(out2&&numFields>=2) wcscpy_s(out2,256,dlg.result2);
@@ -185,27 +190,6 @@ static void LogOutput(const WCHAR* fmt, ...) {
     SendMessageW(g_hOutput,EM_SETSEL,len,len);
     SendMessageW(g_hOutput,EM_REPLACESEL,FALSE,(LPARAM)buf);
     SendMessageW(g_hOutput,EM_SCROLLCARET,0,0);
-}
-
-static void DrawRoundRect(HDC hdc, int x, int y, int w, int h, int radius, COLORREF bg, COLORREF border) {
-    HBRUSH hBrush=CreateSolidBrush(bg); HPEN hPen=CreatePen(PS_SOLID,1,border);
-    HBRUSH hOld=(HBRUSH)SelectObject(hdc,hBrush); HPEN hOldPen=(HPEN)SelectObject(hdc,hPen);
-    POINT pts[8]={{x+radius,y},{x+w-radius,y},{x+w,y+radius},{x+w,y+h-radius},{x+w-radius,y+h},{x+radius,y+h},{x,y+h-radius},{x,y+radius}};
-    Polyline(hdc,pts,8); RECT rc={x+1,y+1,x+w-1,y+h-1}; FillRect(hdc,&rc,hBrush); Polyline(hdc,pts,8);
-    SelectObject(hdc,hOld); SelectObject(hdc,hOldPen); DeleteObject(hBrush); DeleteObject(hPen);
-}
-static void DrawCustomButton(HDC hdc, CustomButton* btn, RECT* rc) {
-    COLORREF bg,text,border; int offsetY=0;
-    if(btn->state==BTN_STATE_PRESSED) { bg=btn->isPrimary?RGB(100,140,210):RGB(60,62,82); text=COLOR_TEXT; border=btn->bgColor; offsetY=1; }
-    else if(btn->state==BTN_STATE_HOVER) { bg=btn->isPrimary?RGB(150,190,255):RGB(70,72,95); text=COLOR_TEXT; border=btn->bgColor; }
-    else { bg=btn->bgColor; text=COLOR_TEXT; border=COLOR_OVERLAY; }
-    int w=rc->right-rc->left,h=rc->bottom-rc->top;
-    DrawRoundRect(hdc,rc->left,rc->top+offsetY,w,h-offsetY,6,bg,border);
-    SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,text);
-    HFONT hOld=(HFONT)SelectObject(hdc,btn->isPrimary?g_hFontBold:g_hFont);
-    RECT trc=*rc; trc.top+=offsetY;
-    DrawTextW(hdc,btn->text,-1,&trc,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    SelectObject(hdc,hOld);
 }
 
 static BOOL OpenDrivers(void) {
@@ -370,8 +354,14 @@ static void CmdShutdownNow(HINSTANCE hInst) {
     else { DWORD err=GetLastError(); if(err==ERROR_ACCESS_DENIED) LogOutput(L"[ERROR] SHUTDOWN_NOW failed: driver locked or wrong password.\n"); else LogOutput(L"[ERROR] SHUTDOWN_NOW failed: %lu\n", err); }
 }
 
-extern int GdrvLoadDriver(const WCHAR* driverPath);
-extern int GdrvUnloadDriver(const WCHAR* driverPath);
+extern unsigned long GdrvGetLastStatus(void);
+extern int GshLoadDriver(const WCHAR* driverPath);
+extern int GshUnloadDriver(const WCHAR* driverPath);
+extern int GdrvIoStart(void);
+extern int GdrvIoStop(void);
+extern int EmbeddedPplProtectProcess(unsigned long pid);
+extern int GshPrepareBuildVariant(void);
+extern const WCHAR* GshVariantName(void);
 
 static void CmdInit(HINSTANCE hInst) {
     WCHAR driverPath[MAX_PATH];
@@ -379,12 +369,19 @@ static void CmdInit(HINSTANCE hInst) {
     if(len==0||len>=MAX_PATH) { LogOutput(L"[ERROR] Cannot get module path.\n"); return; }
     WCHAR* slash=wcsrchr(driverPath,L'\\');
     if(slash) { *(slash+1)=L'\0'; wcscat_s(driverPath,MAX_PATH,L"GlobalShutdownHook.sys"); }
-    LogOutput(L"[*] GlobalShutdownHook init\n");
-    LogOutput(L"    Loading unsigned driver via GDRVLoader...\n");
-    int rc=GdrvLoadDriver(driverPath);
-    if(rc!=0) { LogOutput(L"[ERROR] GdrvLoadDriver failed (code=%d).\n", rc); return; }
+    LogOutput(L"[*] GlobalShutdownHook init (variant: %ws)\n",GshVariantName());
+    {
+        int prep=GshPrepareBuildVariant();
+        if(prep==1) { LogOutput(L"[ERROR] Test signing was just enabled. Reboot Windows and click Init again.\n"); return; }
+        if(prep==-11) { LogOutput(L"[ERROR] HFunction2013.cer is missing next to ClientGUI.exe.\n"); return; }
+        if(prep<0) { LogOutput(L"[ERROR] Variant preparation failed (code=%d).\n",prep); return; }
+    }
+    LogOutput(L"    Loading driver (%ws path)...\n",GshVariantName());
+    int rc=GshLoadDriver(driverPath);
+    if(rc!=0) { LogOutput(L"[ERROR] Driver load failed (code=%d, status=0x%08lX).\n",rc,GdrvGetLastStatus()); return; }
     LogOutput(L"[OK] Driver loaded successfully.\n");
     Sleep(1500);
+
     WCHAR bgPath[MAX_PATH]; wcscpy_s(bgPath,MAX_PATH,driverPath);
     slash=wcsrchr(bgPath,L'\\');
     if(slash) { *(slash+1)=L'\0'; wcscat_s(bgPath,MAX_PATH,L"ShutdownHookBgSrv.exe"); }
@@ -393,14 +390,15 @@ static void CmdInit(HINSTANCE hInst) {
     DWORD bgSrvPid=0;
     if(CreateProcessW(bgPath,NULL,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&pi)) {
         bgSrvPid=pi.dwProcessId;
-        LogOutput(L"[OK] Background service started (PID=%lu).\n", pi.dwProcessId);
+        LogOutput(L"[OK] Background service started (PID=%lu).\n",pi.dwProcessId);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    } else LogOutput(L"[WARN] Could not start background service: %lu\n", GetLastError());
+    } else LogOutput(L"[WARN] Could not start background service: %lu\n",GetLastError());
+
     WCHAR auxPath[MAX_PATH]; wcscpy_s(auxPath,MAX_PATH,driverPath);
     slash=wcsrchr(auxPath,L'\\');
     if(slash) { *(slash+1)=L'\0'; wcscat_s(auxPath,MAX_PATH,L"Auxiliary.sys"); }
-    int auxRc=GdrvLoadDriver(auxPath);
-    if(auxRc!=0) LogOutput(L"[WARN] GdrvLoadDriver(Auxiliary) failed (code=%d).\n", auxRc);
+    int auxRc=GshLoadDriver(auxPath);
+    if(auxRc!=0) LogOutput(L"[WARN] Auxiliary load failed (code=%d).\n",auxRc);
     else {
         LogOutput(L"[OK] Auxiliary.sys loaded.\n");
         Sleep(1000);
@@ -409,14 +407,37 @@ static void CmdInit(HINSTANCE hInst) {
             DWORD bytes=0; HANDLE pidHandle=(HANDLE)(ULONG_PTR)bgSrvPid;
             DeviceIoControl(hAux,IOCTL_AUX_SET_BGSRV_PID,&pidHandle,sizeof(pidHandle),NULL,0,&bytes,NULL);
             LogOutput(L"[OK] BgSrv PID registered with Auxiliary.\n");
-            AUX_PROTECTION_INPUT prot; ZeroMemory(&prot,sizeof(prot)); prot.Pid=pidHandle; prot.ProtectionLevel=AUX_PROTECTION_LEVEL_WINTCB;
-            if(DeviceIoControl(hAux,IOCTL_AUX_SET_PROTECTION,&prot,sizeof(prot),NULL,0,&bytes,NULL)) LogOutput(L"[OK] BgSrv set to WinTCB protected (PPL).\n");
-            else LogOutput(L"[WARN] Set WinTCB protection failed: %lu\n", GetLastError());
+
+            BOOL pplDone=FALSE;
+            if(GdrvIoStart()==0) {
+                int pplRc=EmbeddedPplProtectProcess((unsigned long)bgSrvPid);
+                if(pplRc==0) { LogOutput(L"[OK] BgSrv set to PPL-WinTcb via embedded PPLControl (gdrv).\n"); pplDone=TRUE; }
+                else LogOutput(L"[WARN] Embedded PPLControl failed (code=%d).\n",pplRc);
+            } else LogOutput(L"[WARN] Persistent gdrv I/O unavailable; embedded PPLControl skipped.\n");
+
+            if(!pplDone) {
+                AUX_PROTECTION_INPUT prot; ZeroMemory(&prot,sizeof(prot)); prot.Pid=pidHandle; prot.ProtectionLevel=AUX_PROTECTION_LEVEL_WINTCB;
+                if(DeviceIoControl(hAux,IOCTL_AUX_SET_PROTECTION,&prot,sizeof(prot),NULL,0,&bytes,NULL)) {
+                    LogOutput(L"[OK] BgSrv set to PPL-WinTCB via Auxiliary.\n"); pplDone=TRUE;
+                } else LogOutput(L"[WARN] Auxiliary PPL failed: %lu\n",GetLastError());
+            }
+            if(!pplDone) LogOutput(L"[WARN] PPL protection was not applied.\n");
+
             AUX_HIDE_INPUT hide; ZeroMemory(&hide,sizeof(hide)); hide.Pid=pidHandle;
-            if(DeviceIoControl(hAux,IOCTL_AUX_HIDE_PROCESS,&hide,sizeof(hide),NULL,0,&bytes,NULL)) LogOutput(L"[OK] BgSrv hidden via DKOM.\n");
-            else LogOutput(L"[WARN] DKOM hide failed: %lu\n", GetLastError());
+            if(DeviceIoControl(hAux,IOCTL_AUX_HIDE_PROCESS,&hide,sizeof(hide),NULL,0,&bytes,NULL))
+                LogOutput(L"[OK] BgSrv hidden via Auxiliary DKOM.\n");
+            else LogOutput(L"[WARN] DKOM process hide failed: %lu\n",GetLastError());
+
+            const WCHAR* driverNames[2]={L"GlobalShutdownHook.sys",L"Auxiliary.sys"};
+            for(int i=0;i<2;i++) {
+                AUX_HIDE_DRIVER_INPUT din; ZeroMemory(&din,sizeof(din));
+                wcsncpy_s(din.Name,_countof(din.Name),driverNames[i],_TRUNCATE);
+                if(DeviceIoControl(hAux,IOCTL_AUX_HIDE_DRIVER,&din,sizeof(din),NULL,0,&bytes,NULL))
+                    LogOutput(L"[OK] Driver hidden via DKOM: %ws\n",din.Name);
+                else LogOutput(L"[WARN] DKOM driver hide failed (%ws): %lu\n",din.Name,GetLastError());
+            }
             CloseHandle(hAux);
-        } else LogOutput(L"[WARN] Cannot open Auxiliary device: %lu\n", GetLastError());
+        } else LogOutput(L"[WARN] Cannot open Auxiliary device: %lu\n",GetLastError());
     }
     LogOutput(L"\n[OK] GlobalShutdownHook initialized.\n\n");
 }
@@ -463,7 +484,7 @@ static void CmdQuit(HINSTANCE hInst) {
     if(slash) { *(slash+1)=L'\0'; wcscat_s(driverPath,MAX_PATH,L"GlobalShutdownHook.sys"); }
     CloseDrivers();
     LogOutput(L"[5/6] Unloading GSH driver...\n");
-    int rc=GdrvUnloadDriver(driverPath);
+    int rc=GshUnloadDriver(driverPath);
     if(rc!=0) LogOutput(L"[WARN] GdrvUnloadDriver(GSH) returned %d\n", rc);
     else LogOutput(L"[OK] GSH driver unloaded.\n");
     Sleep(1500);
@@ -471,9 +492,10 @@ static void CmdQuit(HINSTANCE hInst) {
     WCHAR auxPath[MAX_PATH]; wcscpy_s(auxPath,MAX_PATH,driverPath);
     slash=wcsrchr(auxPath,L'\\');
     if(slash) { *(slash+1)=L'\0'; wcscat_s(auxPath,MAX_PATH,L"Auxiliary.sys"); }
-    int auxRc=GdrvUnloadDriver(auxPath);
+    int auxRc=GshUnloadDriver(auxPath);
     if(auxRc!=0) LogOutput(L"[WARN] GdrvUnloadDriver(Aux) returned %d\n", auxRc);
     else LogOutput(L"[OK] Auxiliary driver unloaded.\n");
+    GdrvIoStop();
     LogOutput(L"\n[DONE] GlobalShutdownHook shutdown complete.\n\n");
 }
 
@@ -505,29 +527,6 @@ static void CmdRemovePassword(HINSTANCE hInst) {
     else LogOutput(L"[ERROR] Remove password failed: %lu\n", GetLastError());
 }
 
-static void AddButton(int id, const WCHAR* text, COLORREF bg, BOOL primary, int group) {
-    CustomButton* btn=&g_buttons[g_buttonCount++]; ZeroMemory(btn,sizeof(*btn));
-    btn->id=id; wcscpy_s(btn->text,_countof(btn->text),text); btn->bgColor=bg; btn->state=BTN_STATE_NORMAL; btn->isPrimary=primary; btn->group=group;
-}
-static void InitButtons(void) {
-    g_buttonCount=0;
-    AddButton(ID_BTN_INIT,L"Init",COLOR_BLUE,TRUE,0);
-    AddButton(ID_BTN_QUIT,L"Quit",COLOR_RED,TRUE,0);
-    AddButton(ID_BTN_LOCK,L"Lock",COLOR_MAUVE,FALSE,0);
-    AddButton(ID_BTN_UNLOCK,L"Unlock",COLOR_TEAL,FALSE,0);
-    AddButton(ID_BTN_STATUS,L"Status",COLOR_SURFACE,FALSE,1);
-    AddButton(ID_BTN_LIST,L"List",COLOR_SURFACE,FALSE,1);
-    AddButton(ID_BTN_FAILURES,L"Failures",COLOR_SURFACE,FALSE,1);
-    AddButton(ID_BTN_QUEUE,L"Queue",COLOR_SURFACE,FALSE,1);
-    AddButton(ID_BTN_SETPASS,L"Set Password",COLOR_PEACH,FALSE,2);
-    AddButton(ID_BTN_RMPASS,L"Remove Password",COLOR_PEACH,FALSE,2);
-    AddButton(ID_BTN_CLEAR,L"Clear Log",COLOR_SURFACE,FALSE,2);
-    AddButton(ID_BTN_UNHOOK,L"Unhook All",COLOR_YELLOW,FALSE,2);
-    AddButton(ID_BTN_TEST,L"Test",COLOR_GREEN,FALSE,3);
-    AddButton(ID_BTN_TESTADVAPI,L"Test Advapi",COLOR_GREEN,FALSE,3);
-    AddButton(ID_BTN_MONITOR,L"Monitor",COLOR_MAROON,FALSE,3);
-    AddButton(ID_BTN_SHUTDOWNNOW,L"Shutdown Now",COLOR_RED,FALSE,3);
-}
 static void HandleButtonClick(int id, HINSTANCE hInst) {
     switch(id) {
     case ID_BTN_INIT: CmdInit(hInst); break;
@@ -548,24 +547,56 @@ static void HandleButtonClick(int id, HINSTANCE hInst) {
     case ID_BTN_SHUTDOWNNOW: CmdShutdownNow(hInst); break;
     }
 }
-/* issue #6: buttons span the full client width, labels never clip offscreen,
- * everything scales with DPI. Shared by WM_SIZE and WM_PAINT. */
-static void GetButtonRect(int index, RECT* rc) {
-    RECT cr={0}; if(g_hWnd) GetClientRect(g_hWnd,&cr);
-    int margin=Scale(15),gap=Scale(8),labelH=Scale(18),groupGap=Scale(12);
-    int btnH=Scale(32),cols=4;
+
+typedef struct { int id; const WCHAR* text; } GuiButtonDef;
+static const GuiButtonDef kBtnDefs[GUI_BUTTON_COUNT] = {
+    {ID_BTN_INIT,L"Init"}, {ID_BTN_QUIT,L"Quit"}, {ID_BTN_LOCK,L"Lock"}, {ID_BTN_UNLOCK,L"Unlock"},
+    {ID_BTN_STATUS,L"Status"}, {ID_BTN_LIST,L"List"}, {ID_BTN_FAILURES,L"Failures"}, {ID_BTN_QUEUE,L"Queue"},
+    {ID_BTN_SETPASS,L"Set Password"}, {ID_BTN_RMPASS,L"Remove Password"}, {ID_BTN_CLEAR,L"Clear Log"}, {ID_BTN_UNHOOK,L"Unhook All"},
+    {ID_BTN_TEST,L"Test"}, {ID_BTN_TESTADVAPI,L"Test Advapi"}, {ID_BTN_MONITOR,L"Monitor"}, {ID_BTN_SHUTDOWNNOW,L"Shutdown Now"}
+};
+static const WCHAR* kGroupNames[4] = { L"CONTROL", L"QUERY", L"MANAGE", L"TEST" };
+
+static void ApplyGuiFonts(void) {
+    if(g_hOutput) SendMessageW(g_hOutput,WM_SETFONT,(WPARAM)g_hFontOutput,TRUE);
+    for(int i=0;i<g_btnCount;i++) {
+        if(g_btnHwnd[i])
+            SendMessageW(g_btnHwnd[i],WM_SETFONT,(WPARAM)(i<2?g_hFontBold:g_hFont),TRUE);
+    }
+}
+
+static void CreateButtons(HINSTANCE hInst) {
+    g_btnCount=0;
+    for(int i=0;i<GUI_BUTTON_COUNT;i++) {
+        g_btnId[i]=kBtnDefs[i].id;
+        g_btnHwnd[i]=CreateWindowExW(0,L"BUTTON",kBtnDefs[i].text,
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,
+            0,0,10,10,g_hWnd,(HMENU)(INT_PTR)kBtnDefs[i].id,hInst,NULL);
+        if(g_btnHwnd[i]) g_btnCount++;
+    }
+    ApplyGuiFonts();
+}
+
+static int GetOutputTop(void) {
+    return Scale(15)+4*(Scale(18)+Scale(34)+Scale(12))+Scale(8);
+}
+
+static void LayoutControls(HWND hWnd) {
+    RECT cr={0}; GetClientRect(hWnd,&cr);
+    int margin=Scale(15),gap=Scale(8),labelH=Scale(18),groupGap=Scale(12),btnH=Scale(34),cols=4;
     int avail=(cr.right-cr.left)-2*margin;
     int btnW=(avail-(cols-1)*gap)/cols;
-    int groupStartIdx[4]={0,4,8,12};
-    int group=g_buttons[index].group;
-    int idxInGroup=index-groupStartIdx[group];
-    rc->left=margin+idxInGroup*(btnW+gap);
-    rc->top=margin+labelH+group*(labelH+btnH+groupGap);
-    rc->right=rc->left+btnW;
-    rc->bottom=rc->top+btnH;
-}
-static int GetOutputTop(void) {
-    return Scale(15)+4*(Scale(18)+Scale(32)+Scale(12))+Scale(8);
+    if(btnW<Scale(60)) btnW=Scale(60);
+    for(int i=0;i<g_btnCount;i++) {
+        int group=i/4, col=i%4;
+        int x=margin+col*(btnW+gap);
+        int y=margin+labelH+group*(labelH+btnH+groupGap);
+        MoveWindow(g_btnHwnd[i],x,y,btnW,btnH,TRUE);
+    }
+    int outTop=GetOutputTop();
+    int outW=avail; if(outW<Scale(120)) outW=Scale(120);
+    int outH=(cr.bottom-cr.top)-outTop-Scale(10); if(outH<Scale(80)) outH=Scale(80);
+    if(g_hOutput) MoveWindow(g_hOutput,margin,outTop,outW,outH,TRUE);
 }
 
 static void CreateGuiFonts(void) {
@@ -574,9 +605,11 @@ static void CreateGuiFonts(void) {
     g_hFont=CreateFontW(-Scale(15),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_hFontBold=CreateFontW(-Scale(15),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_hFontSmall=CreateFontW(-Scale(12),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    /* issue #6: monospace output so tabular status/list text aligns. */
     g_hFontOutput=CreateFontW(-Scale(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,FIXED_PITCH|FF_MODERN,L"Consolas");
+    ApplyGuiFonts();
 }
+
+#define WM_APP_REFRESH (WM_APP + 1)
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     static HINSTANCE s_hInst=NULL;
@@ -587,9 +620,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         if(!g_hbrBg) g_hbrBg=CreateSolidBrush(COLOR_BG);
         if(!g_hbrSurface) g_hbrSurface=CreateSolidBrush(COLOR_SURFACE);
         CreateGuiFonts();
-        g_hOutput=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,0,0,0,0,hWnd,(HMENU)ID_OUTPUT,s_hInst,NULL);
+        g_hOutput=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",
+            WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY|ES_WANTRETURN,
+            0,0,0,0,hWnd,(HMENU)ID_OUTPUT,s_hInst,NULL);
+        if(!g_hOutput) return -1;
         SendMessageW(g_hOutput,WM_SETFONT,(WPARAM)g_hFontOutput,TRUE);
-        InitButtons();
+        CreateButtons(s_hInst);
+        LayoutControls(hWnd);
         LogOutput(L"GlobalShutdownHook GUI Control Panel\r\n");
         LogOutput(L"==================================\r\n");
         LogOutput(L"Click 'Init' to load drivers and start BgSrv.\r\n\r\n");
@@ -598,58 +635,43 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DPICHANGED: {
         g_dpi=HIWORD(wParam);
         CreateGuiFonts();
-        SendMessageW(g_hOutput,WM_SETFONT,(WPARAM)g_hFontOutput,TRUE);
         RECT* prc=(RECT*)lParam;
         SetWindowPos(hWnd,NULL,prc->left,prc->top,prc->right-prc->left,prc->bottom-prc->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        LayoutControls(hWnd);
         InvalidateRect(hWnd,NULL,TRUE);
         return 0;
     }
     case WM_TIMER: if(wParam==ID_TIMER_MONITOR) { MonitorTick(); return 0; } break;
-    case WM_SIZE: { int w=LOWORD(lParam),h=HIWORD(lParam); int outTop=GetOutputTop(); SetWindowPos(g_hOutput,NULL,Scale(15),outTop,w-2*Scale(15),h-outTop-Scale(10),SWP_NOZORDER); InvalidateRect(hWnd,NULL,TRUE); return 0; }
+    case WM_SIZE: LayoutControls(hWnd); InvalidateRect(hWnd,NULL,TRUE); return 0;
+    case WM_COMMAND: {
+        int id=LOWORD(wParam);
+        if(HIWORD(wParam)==BN_CLICKED && id>=1001 && id<=1016) {
+            HandleButtonClick(id,s_hInst);
+            return 0;
+        }
+        break;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC hdc=BeginPaint(hWnd,&ps); RECT rc; GetClientRect(hWnd,&rc);
         FillRect(hdc,&rc,g_hbrBg);
         SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,COLOR_SUBTEXT);
         HFONT hOld=(HFONT)SelectObject(hdc,g_hFontSmall);
-        const WCHAR* groups[4]={L"CONTROL",L"QUERY",L"MANAGE",L"TEST"};
-        for(int g=0;g<4;g++) { RECT br; GetButtonRect(g*4,&br); TextOutW(hdc,br.left,br.top-Scale(18),groups[g],(int)wcslen(groups[g])); }
-        RECT outRc; GetWindowRect(g_hOutput,&outRc); ScreenToClient(hWnd,(LPPOINT)&outRc);
-        TextOutW(hdc,Scale(15),outRc.top-Scale(16),L"OUTPUT",6);
+        int margin=Scale(15),labelH=Scale(18),btnH=Scale(34),groupGap=Scale(12);
+        for(int g=0;g<4;g++) {
+            int y=margin+g*(labelH+btnH+groupGap);
+            TextOutW(hdc,margin,y,kGroupNames[g],(int)wcslen(kGroupNames[g]));
+        }
+        TextOutW(hdc,margin,GetOutputTop()-Scale(16),L"OUTPUT",6);
         SelectObject(hdc,hOld);
-        for(int i=0;i<g_buttonCount;i++) { RECT br; GetButtonRect(i,&br); DrawCustomButton(hdc,&g_buttons[i],&br); }
         EndPaint(hWnd,&ps); return 0;
     }
-    case WM_LBUTTONDOWN: { int x=(short)LOWORD(lParam),y=(short)HIWORD(lParam);
-        for(int i=0;i<g_buttonCount;i++) { RECT rc; GetButtonRect(i,&rc);
-            if(x>=rc.left&&x<=rc.right&&y>=rc.top&&y<=rc.bottom) { g_buttons[i].state=BTN_STATE_PRESSED; InvalidateRect(hWnd,NULL,FALSE); SetCapture(hWnd); return 0; } }
-        return 0; }
-    case WM_LBUTTONUP: { ReleaseCapture(); int x=(short)LOWORD(lParam),y=(short)HIWORD(lParam);
-        for(int i=0;i<g_buttonCount;i++) { g_buttons[i].state=BTN_STATE_NORMAL; RECT rc; GetButtonRect(i,&rc);
-            if(x>=rc.left&&x<=rc.right&&y>=rc.top&&y<=rc.bottom) HandleButtonClick(g_buttons[i].id,s_hInst); }
-        InvalidateRect(hWnd,NULL,FALSE); return 0; }
-    case WM_MOUSEMOVE: {
-        int x=(short)LOWORD(lParam),y=(short)HIWORD(lParam);
-        BOOL pressed=(wParam&MK_LBUTTON)!=0;
-        /* issue #6: real hover highlight (previously hover was never set). */
-        for(int i=0;i<g_buttonCount;i++) { RECT rc; GetButtonRect(i,&rc);
-            BOOL inside=(x>=rc.left&&x<=rc.right&&y>=rc.top&&y<=rc.bottom);
-            int newState=g_buttons[i].state;
-            if(pressed) newState=inside?BTN_STATE_PRESSED:BTN_STATE_NORMAL;
-            else newState=inside?BTN_STATE_HOVER:BTN_STATE_NORMAL;
-            if(newState!=g_buttons[i].state) { g_buttons[i].state=newState; InvalidateRect(hWnd,&rc,FALSE); }
-        }
-        if(!g_bMouseTracking) {
-            TRACKMOUSEEVENT tme={sizeof(tme),TME_LEAVE,hWnd,0};
-            TrackMouseEvent(&tme); g_bMouseTracking=TRUE;
-        }
-        return 0; }
-    case WM_MOUSELEAVE: {
-        g_bMouseTracking=FALSE;
-        for(int i=0;i<g_buttonCount;i++) if(g_buttons[i].state==BTN_STATE_HOVER) g_buttons[i].state=BTN_STATE_NORMAL;
-        InvalidateRect(hWnd,NULL,FALSE);
-        return 0; }
-    /* issue #6: return cached brushes (previously leaked a brush per message). */
-    case WM_CTLCOLOREDIT: case WM_CTLCOLORSTATIC: { HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_SURFACE); SetTextColor(hdc,COLOR_TEXT); return (LRESULT)g_hbrSurface; }
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORSTATIC: {
+        HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_SURFACE); SetTextColor(hdc,COLOR_TEXT);
+        return (LRESULT)g_hbrSurface;
+    }
+    case WM_CTLCOLORBTN: {
+        HDC hdc=(HDC)wParam; SetBkColor(hdc,COLOR_BG); return (LRESULT)g_hbrBg;
+    }
     case WM_CLOSE: {
         if(!OpenDrivers()) { DestroyWindow(hWnd); return 0; }
         if(!IsPasswordSet()) { LogOutput(L"[ERROR] Close denied: no password configured. Set a password first.\n"); return 0; }
@@ -661,6 +683,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DESTROY: if(g_bMonitoring) KillTimer(hWnd,ID_TIMER_MONITOR); CloseDrivers();
         if(g_hFont)DeleteObject(g_hFont); if(g_hFontBold)DeleteObject(g_hFontBold);
         if(g_hFontSmall)DeleteObject(g_hFontSmall); if(g_hFontOutput)DeleteObject(g_hFontOutput);
+        if(g_hbrBg){DeleteObject(g_hbrBg);g_hbrBg=NULL;}
+        if(g_hbrSurface){DeleteObject(g_hbrSurface);g_hbrSurface=NULL;}
         PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hWnd,msg,wParam,lParam);
@@ -668,12 +692,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show) {
     UNREFERENCED_PARAMETER(hPrev); UNREFERENCED_PARAMETER(cmd);
-    /* issue #6: per-monitor DPI awareness (crisp text on high-DPI displays). */
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX icc; icc.dwSize=sizeof(icc); icc.dwICC=ICC_WIN95_CLASSES; InitCommonControlsEx(&icc);
     WNDCLASSW wc={0}; wc.lpfnWndProc=WndProc; wc.hInstance=hInst; wc.lpszClassName=L"GSHGUI";
     wc.hbrBackground=CreateSolidBrush(COLOR_BG); wc.hCursor=LoadCursor(NULL,IDC_ARROW); RegisterClassW(&wc);
-    HWND hWnd=CreateWindowExW(0,L"GSHGUI",L"GlobalShutdownHook Control Panel",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,760,640,NULL,NULL,hInst,NULL);
+    HWND hWnd=CreateWindowExW(0,L"GSHGUI",L"GlobalShutdownHook Control Panel",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,860,720,NULL,NULL,hInst,NULL);
+    if(!hWnd) return 1;
     ShowWindow(hWnd,show); UpdateWindow(hWnd);
     MSG msg; while(GetMessageW(&msg,NULL,0,0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     return (int)msg.wParam;

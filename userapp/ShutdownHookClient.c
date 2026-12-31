@@ -22,7 +22,6 @@
 
 #include "../driver/GlobalShutdownHook/gsh_common.h"
 #include "../driver/Auxiliary/Auxiliary.h"
-#include "RTCore64_embedded.h"  /* 内嵌的 RTCore64.sys (BYOVD) */
 
 /* ---- 调试宏 ---- */
 #define DBG_PRINT(fmt, ...) \
@@ -869,16 +868,34 @@ static int CmdQueryStatus(HANDLE hDriver)
 }
 
 /* GDRVLoader 桥接函数（在 gdrv_bridge.cpp 中实现） */
-extern int GdrvLoadDriver(const wchar_t *targetDriverPath);
-extern int GdrvUnloadDriver(const wchar_t *driverName);
+extern int GshLoadDriver(const wchar_t *targetDriverPath);
+extern int GshUnloadDriver(const wchar_t *driverName);
 extern unsigned long GdrvGetLastStatus(void);
+extern int GdrvIoStart(void);
+extern int GdrvIoStop(void);
+extern int EmbeddedPplProtectProcess(unsigned long pid);
+extern int GshPrepareBuildVariant(void);
+extern const wchar_t *GshVariantName(void);
 
 /* ---- init（GDRVLoader 加载驱动 + 启动后台服务） ---- */
 static int CmdInit(VOID)
 {
     DBG_PRINT("CmdInit called");
-    printf("[*] GlobalShutdownHook init\n");
-    printf("    Loading unsigned driver via GDRVLoader...\n");
+    printf("[*] GlobalShutdownHook init (variant: %ws)\n", GshVariantName());
+    {
+        int prep = GshPrepareBuildVariant();
+        if (prep == 1) {
+            fprintf(stderr, "[ERROR] Test signing was just enabled; reboot Windows and run init again.\n");
+            return 1;
+        } else if (prep == -11) {
+            fprintf(stderr, "[ERROR] HFunction2013.cer is missing next to the client.\n");
+            return 1;
+        } else if (prep < 0) {
+            fprintf(stderr, "[ERROR] Build-variant preparation failed (code=%d).\n", prep);
+            return 1;
+        }
+    }
+    printf("    Loading driver (%ws path)...\n", GshVariantName());
 
     /* 构造驱动路径：相对于可执行文件所在目录 */
     WCHAR driverPath[MAX_PATH];
@@ -899,8 +916,8 @@ static int CmdInit(VOID)
     wprintf(L"    Driver path: %s\n", driverPath);
 
     /* 1. 通过 GDRVLoader 加载未签名驱动 */
-    DBG_PRINT("Calling GdrvLoadDriver(%ls)", driverPath);
-    int rc = GdrvLoadDriver(driverPath);
+    DBG_PRINT("Calling GshLoadDriver(%ls)", driverPath);
+    int rc = GshLoadDriver(driverPath);
     DBG_PRINT("GdrvLoadDriver returned %d", rc);
     if (rc != 0)
     {
@@ -957,12 +974,12 @@ static int CmdInit(VOID)
     wcscat_s(auxPath, MAX_PATH, L"Auxiliary.sys");
     DBG_PRINT("Auxiliary driver path = %ls", auxPath);
 
-    DBG_PRINT("Calling GdrvLoadDriver(%ls)", auxPath);
-    int auxRc = GdrvLoadDriver(auxPath);
-    DBG_PRINT("GdrvLoadDriver(Auxiliary) returned %d", auxRc);
+    DBG_PRINT("Calling GshLoadDriver(%ls)", auxPath);
+    int auxRc = GshLoadDriver(auxPath);
+    DBG_PRINT("GshLoadDriver(Auxiliary) returned %d", auxRc);
     if (auxRc != 0)
     {
-        fprintf(stderr, "[WARN] GdrvLoadDriver(Auxiliary) failed (code=%d). Syscall interception disabled.\n", auxRc);
+        fprintf(stderr, "[WARN] GshLoadDriver(Auxiliary) failed (code=%d). Syscall interception disabled.\n", auxRc);
         DBG_PRINT("Auxiliary load failed, last status=%lu", GdrvGetLastStatus());
     }
     else
@@ -1003,192 +1020,74 @@ static int CmdInit(VOID)
         }
     }
 
-    /* 6. PPL 保护 - 优先 Auxiliary 内核 IOCTL，失败回退独立 PPLControl.exe (依赖 RTCore64.sys) */
+    /* 6. PPL protection:
+     *    primary: embedded PPLControl (compiled into the client) via gdrv kernel R/W
+     *    fallback: Auxiliary kernel IOCTL (in case gdrv device cannot be opened). */
     {
         BOOL pplDone = FALSE;
-        /* issue #7: Auxiliary resolves the target via PsLookupProcessByProcessId
-         * (works even after DKOM hiding), needs no BYOVD driver, and the kernel
-         * verifies the write by read-back. */
-        {
+        DWORD pplRc = 1;
+        if (GdrvIoStart() == 0) {
+            pplRc = (DWORD)EmbeddedPplProtectProcess(bgSrvPidVal);
+            if (pplRc == 0) {
+                printf("[OK] BgSrv set to PPL-WinTcb via embedded PPLControl (gdrv).\n");
+                pplDone = TRUE;
+            } else {
+                fprintf(stderr, "[WARN] Embedded PPLControl failed (code=%lu).\n", pplRc);
+            }
+        } else {
+            fprintf(stderr, "[WARN] Persistent gdrv I/O unavailable; embedded PPLControl skipped.\n");
+        }
+
+        if (!pplDone) {
             HANDLE hAuxPpl = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
                                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hAuxPpl != INVALID_HANDLE_VALUE)
-            {
+            if (hAuxPpl != INVALID_HANDLE_VALUE) {
                 AUX_PROTECTION_INPUT req;
                 DWORD br = 0;
                 req.Pid = (HANDLE)(ULONG_PTR)bgSrvPidVal;
                 req.ProtectionLevel = AUX_PROTECTION_LEVEL_WINTCB;
                 if (DeviceIoControl(hAuxPpl, IOCTL_AUX_SET_PROTECTION, &req, sizeof(req),
-                                    NULL, 0, &br, NULL))
-                {
+                                    NULL, 0, &br, NULL)) {
                     printf("[OK] BgSrv set to PPL-WinTcb via Auxiliary (kernel read-back verified).\n");
                     pplDone = TRUE;
-                }
-                else
-                {
-                    fprintf(stderr, "[WARN] Auxiliary PPL IOCTL failed: %lu, trying PPLControl.exe\n", GetLastError());
+                } else {
+                    fprintf(stderr, "[WARN] Auxiliary PPL IOCTL failed: %lu\n", GetLastError());
                 }
                 CloseHandle(hAuxPpl);
             }
         }
-
         if (!pplDone)
-        {
-        DBG_PRINT("Starting PPL protection setup...");
-
-        /* 从内嵌数据释放 RTCore64.sys 到临时文件 */
-        WCHAR rtCorePath[MAX_PATH];
-        wcscpy_s(rtCorePath, MAX_PATH, driverPath);
-        WCHAR *rcSlash = wcsrchr(rtCorePath, L'\\');
-        if (rcSlash)
-            *(rcSlash + 1) = L'\0';
-        wcscat_s(rtCorePath, MAX_PATH, L"RTCore64.sys");
-        DBG_PRINT("RTCore64.sys path = %ls", rtCorePath);
-
-        /* 如果文件不存在，从内嵌数据释放 */
-        if (GetFileAttributesW(rtCorePath) == INVALID_FILE_ATTRIBUTES)
-        {
-            DBG_PRINT("RTCore64.sys not found on disk, extracting from embedded data...");
-            HANDLE hFile = CreateFileW(rtCorePath, GENERIC_WRITE, 0, NULL,
-                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hFile != INVALID_HANDLE_VALUE)
-            {
-                DWORD bytesWritten = 0;
-                WriteFile(hFile, RTCore64_sys_data, (DWORD)RTCore64_sys_size,
-                          &bytesWritten, NULL);
-                CloseHandle(hFile);
-                printf("[OK] RTCore64.sys extracted from embedded data (%zu bytes).\n", RTCore64_sys_size);
-                DBG_PRINT("Extracted %lu bytes to %ls", bytesWritten, rtCorePath);
-            }
-            else
-            {
-                fprintf(stderr, "[WARN] Failed to extract RTCore64.sys: %lu\n", GetLastError());
-            }
-        }
-
-        DBG_PRINT("Calling GdrvLoadDriver(%ls)", rtCorePath);
-        int rcRtc = GdrvLoadDriver(rtCorePath);
-        DBG_PRINT("GdrvLoadDriver(RTCore64) returned %d", rcRtc);
-        if (rcRtc == 0)
-        {
-            printf("[OK] RTCore64.sys loaded (PPLControl dependency).\n");
-            Sleep(500);
-
-            /* 运行 PPLControl.exe protect <pid> PPL WinTcb */
-            WCHAR pplExePath[MAX_PATH];
-            wcscpy_s(pplExePath, MAX_PATH, driverPath);
-            WCHAR *pplSlash = wcsrchr(pplExePath, L'\\');
-            if (pplSlash)
-                *(pplSlash + 1) = L'\0';
-            wcscat_s(pplExePath, MAX_PATH, L"PPLcontrol.exe");
-            DBG_PRINT("PPLControl.exe path = %ls", pplExePath);
-
-            WCHAR cmdLine[MAX_PATH * 2];
-            swprintf_s(cmdLine, _countof(cmdLine),
-                       L"\"%s\" protect %lu PPL WinTcb", pplExePath, bgSrvPidVal);
-            DBG_PRINT("Command line = %ls", cmdLine);
-
-            STARTUPINFOW siPpl;
-            PROCESS_INFORMATION piPpl;
-            ZeroMemory(&siPpl, sizeof(siPpl));
-            siPpl.cb = sizeof(siPpl);
-            ZeroMemory(&piPpl, sizeof(piPpl));
-
-            DBG_PRINT("Creating PPLControl process...");
-            if (CreateProcessW(NULL, cmdLine, NULL, NULL, FALSE,
-                               CREATE_NO_WINDOW, NULL, NULL, &siPpl, &piPpl))
-            {
-                DBG_PRINT("PPLControl process created, PID=%lu", piPpl.dwProcessId);
-                WaitForSingleObject(piPpl.hProcess, 10000);
-                DWORD exitCode = 1;
-                GetExitCodeProcess(piPpl.hProcess, &exitCode);
-                DBG_PRINT("PPLControl exit code = %lu", exitCode);
-                if (exitCode == 0)
-                {
-                    printf("[OK] BgSrv set to WinTcb protected (PPL via PPLControl.exe).\n");
-                }
-                else
-                {
-                    fprintf(stderr, "[WARN] PPLControl.exe protect failed (exit code=%lu).\n", exitCode);
-                }
-                CloseHandle(piPpl.hThread);
-                CloseHandle(piPpl.hProcess);
-                DBG_PRINT("PPLControl handles closed");
-            }
-            else
-            {
-                fprintf(stderr, "[WARN] Could not run PPLControl.exe: %lu\n", GetLastError());
-                DBG_PRINT("CreateProcessW(PPLControl) failed, error=%lu", GetLastError());
-            }
-        }
-        else
-        {
-            fprintf(stderr, "[WARN] GdrvLoadDriver(RTCore64) failed (code=%d). PPL protection skipped.\n", rcRtc);
-            DBG_PRINT("RTCore64 load failed, last status=%lu", GdrvGetLastStatus());
-        }
-        }
+            fprintf(stderr, "[WARN] PPL protection could not be applied by either embedded PPLControl or Auxiliary.\n");
     }
 
-    /* 7. DKOM 进程隐藏 — 通过独立 HideProcessesDKOM.sys 实现 */
+    /* 7. DKOM hide BgSrv process and our drivers via Auxiliary */
     {
-        DBG_PRINT("Starting DKOM hide setup...");
-        WCHAR dkomPath[MAX_PATH];
-        wcscpy_s(dkomPath, MAX_PATH, driverPath);
-        WCHAR *dkSlash = wcsrchr(dkomPath, L'\\');
-        if (dkSlash)
-            *(dkSlash + 1) = L'\0';
-        wcscat_s(dkomPath, MAX_PATH, L"HideProcess.sys");
-        DBG_PRINT("HideProcess.sys path = %ls", dkomPath);
-
-        DBG_PRINT("Calling GdrvLoadDriver(%ls)", dkomPath);
-        int rcDkom = GdrvLoadDriver(dkomPath);
-        DBG_PRINT("GdrvLoadDriver(HideProcess) returned %d", rcDkom);
-        if (rcDkom == 0)
-        {
-            printf("[OK] HideProcess.sys loaded (DKOM process hider).\n");
-            Sleep(500);
-
-            /* 打开 \\.\HideProcess 设备，传入 BgSrv 进程名 */
-            DBG_PRINT("Opening HideProcess device: \\\\.\\HideProcess");
-            HANDLE hDkom = CreateFileW(L"\\\\.\\HideProcess",
-                                       GENERIC_READ | GENERIC_WRITE,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hDkom != INVALID_HANDLE_VALUE)
-            {
-                DBG_PRINT("HideProcess device opened, handle=0x%p", hDkom);
-                char procName[] = "ShutdownHookBgSrv.exe";
-                DWORD bytesRet = 0;
-                /* IOCTL 定义照抄 HideProcessesDKOM/UserApp/UserApp.cpp:
-                   #define IOCTL_GET_PROCESSNAME CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS) */
-                #define IOCTL_GET_PROCESSNAME CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
-                DBG_PRINT("Sending IOCTL IOCTL_GET_PROCESSNAME with process name: %s", procName);
-                BOOL ioctlResult = DeviceIoControl(hDkom, IOCTL_GET_PROCESSNAME,
-                                                   procName, (DWORD)strlen(procName) + 1,
-                                                   NULL, 0, &bytesRet, NULL);
-                DBG_PRINT("DKOM hide IOCTL returned %d, error=%lu", ioctlResult, GetLastError());
-                if (ioctlResult)
-                {
-                    printf("[OK] BgSrv hidden via DKOM (HideProcess.sys).\n");
-                }
-                else
-                {
-                    fprintf(stderr, "[WARN] DKOM hide IOCTL failed: %lu\n", GetLastError());
-                }
-                CloseHandle(hDkom);
-                DBG_PRINT("HideProcess handle closed");
-            }
+        HANDLE hAux = CreateFileW(AUX_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hAux != INVALID_HANDLE_VALUE) {
+            DWORD br = 0;
+            AUX_HIDE_INPUT hide;
+            hide.Pid = (HANDLE)(ULONG_PTR)bgSrvPidVal;
+            if (DeviceIoControl(hAux, IOCTL_AUX_HIDE_PROCESS, &hide, sizeof(hide), NULL, 0, &br, NULL))
+                printf("[OK] BgSrv hidden via Auxiliary DKOM.\n");
             else
-            {
-                fprintf(stderr, "[WARN] Cannot open HideProcess device: %lu\n", GetLastError());
-                DBG_PRINT("CreateFileW(HideProcess) failed, error=%lu", GetLastError());
+                fprintf(stderr, "[WARN] DKOM process hide failed: %lu\n", GetLastError());
+
+            const WCHAR* driverNames[2] = { L"GlobalShutdownHook.sys", L"Auxiliary.sys" };
+            for (int i = 0; i < 2; i++) {
+                AUX_HIDE_DRIVER_INPUT din;
+                ZeroMemory(&din, sizeof(din));
+                wcsncpy_s(din.Name, _countof(din.Name), driverNames[i], _TRUNCATE);
+                if (DeviceIoControl(hAux, IOCTL_AUX_HIDE_DRIVER, &din, sizeof(din), NULL, 0, &br, NULL))
+                    printf("[OK] Driver hidden via DKOM: %ws\n", din.Name);
+                else
+                    fprintf(stderr, "[WARN] DKOM driver hide failed (%ws): %lu\n", din.Name, GetLastError());
             }
-        }
-        else
-        {
-            fprintf(stderr, "[WARN] GdrvLoadDriver(HideProcess) failed (code=%d). DKOM hide skipped.\n", rcDkom);
-            DBG_PRINT("HideProcess load failed, last status=%lu", GdrvGetLastStatus());
+            CloseHandle(hAux);
+        } else {
+            fprintf(stderr, "[WARN] Cannot open Auxiliary device for DKOM hiding: %lu\n", GetLastError());
         }
     }
 
@@ -1356,12 +1255,12 @@ static int CmdQuit(HANDLE hDriver)
     DBG_PRINT("GSH driver path = %ls", driverPath);
 
     printf("[5/6] Unloading GSH driver...\n");
-    DBG_PRINT("Calling GdrvUnloadDriver(%ls)", driverPath);
-    int rc = GdrvUnloadDriver(driverPath);
-    DBG_PRINT("GdrvUnloadDriver(GSH) returned %d", rc);
+    DBG_PRINT("Calling GshUnloadDriver(%ls)", driverPath);
+    int rc = GshUnloadDriver(driverPath);
+    DBG_PRINT("GshUnloadDriver(GSH) returned %d", rc);
     if (rc != 0)
     {
-        fprintf(stderr, "[WARN] GdrvUnloadDriver(GSH) returned %d\n", rc);
+        fprintf(stderr, "[WARN] GshUnloadDriver(GSH) returned %d\n", rc);
         DBG_PRINT("GSH driver unload failed, last status=%lu", GdrvGetLastStatus());
     }
     else
@@ -1386,18 +1285,20 @@ static int CmdQuit(HANDLE hDriver)
         wcscat_s(auxPath, MAX_PATH, L"Auxiliary.sys");
     }
     DBG_PRINT("Auxiliary driver path = %ls", auxPath);
-    DBG_PRINT("Calling GdrvUnloadDriver(%ls)", auxPath);
-    int auxRc = GdrvUnloadDriver(auxPath);
-    DBG_PRINT("GdrvUnloadDriver(Aux) returned %d", auxRc);
+    DBG_PRINT("Calling GshUnloadDriver(%ls)", auxPath);
+    int auxRc = GshUnloadDriver(auxPath);
+    DBG_PRINT("GshUnloadDriver(Aux) returned %d", auxRc);
     if (auxRc != 0)
     {
-        fprintf(stderr, "[WARN] GdrvUnloadDriver(Aux) returned %d\n", auxRc);
+        fprintf(stderr, "[WARN] GshUnloadDriver(Aux) returned %d\n", auxRc);
         DBG_PRINT("Auxiliary driver unload failed, last status=%lu", GdrvGetLastStatus());
     }
     else
     {
         printf("[OK] Auxiliary driver unloaded.\n");
     }
+
+    GdrvIoStop();
 
     printf("\n[DONE] GlobalShutdownHook shutdown complete.\n");
     printf("       Background service will exit automatically (detected driver unload).\n");

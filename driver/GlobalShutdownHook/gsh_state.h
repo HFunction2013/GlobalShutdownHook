@@ -18,6 +18,8 @@ typedef struct _GSH_HOOK_ENTRY {
     ULONG          FunctionId;
     ULONG          State;
     PVOID          TargetAddress;       /* 用户态函数地址 */
+    PVOID          CounterAddress;      /* per-process user counter incremented by hook stub */
+    ULONG          ReportedCount;       /* last sampled counter value */
     UCHAR          OriginalBytes[GSH_HOOK_BYTE_COUNT];
     ULONG          OriginalProtection;  /* 原内存保护属性 */
     PEPROCESS      Process;             /* 引用的 EPROCESS，恢复时用 */
