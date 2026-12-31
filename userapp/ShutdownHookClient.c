@@ -13,6 +13,8 @@
  *   help                显示帮助
  */
 #include <windows.h>
+#include <wchar.h>
+#include <stdlib.h>
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -4,6 +4,8 @@
  * 功能与 CLI 完全对齐
  */
 #include <windows.h>
+#include <wchar.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

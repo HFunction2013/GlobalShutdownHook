@@ -7,6 +7,8 @@
  *                                into LocalMachine Root + TrustedPublisher.
  */
 #include <windows.h>
+#include <wchar.h>
+#include <stdlib.h>
 #include <wincrypt.h>
 #include <stdio.h>
 

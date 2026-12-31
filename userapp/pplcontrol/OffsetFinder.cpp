@@ -15,7 +15,7 @@ OffsetFinder::OffsetFinder()
 		swprintf_s(kernelPath, MAX_PATH, L"%ws\\%ws", systemDir, OF_STR_KERNEL_IMAGE_FILE_NAME_W);
 		PVOID mapped = NULL;
 		SIZE_T viewSize = 0;
-		if (NT_SUCCESS(MapFileSectionView(kernelPath, FALSE, &mapped, &viewSize)))
+		if (MapFileSectionView(kernelPath, FALSE, &mapped, &viewSize) >= 0)
 			_KernelModule = (HMODULE)mapped;
 	}
 }
