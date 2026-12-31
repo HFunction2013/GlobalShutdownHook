@@ -98,7 +98,7 @@ jobs:
         run: |
           foreach ($variant in @('BYOVD','testsigning','testsigning-cer')) {
             Write-Host "========== Building $variant =========="
-            & .\scripts\build.ps1 -Variant $variant -Sign -CertThumbprint $env:CERT_THUMBPRINT -CertCerPath $env:CERT_CER
+            & .\scripts\build.ps1 -Variant $variant -CertThumbprint $env:CERT_THUMBPRINT -CertCerPath $env:CERT_CER
             if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed for $variant" }
           }
 
