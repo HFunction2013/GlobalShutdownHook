@@ -74,10 +74,28 @@ try {
     $ok = Wait-Element -Root $dlg -Condition $okCond -TimeoutMs 5000
     if ($null -eq $ok) { throw 'Dialog OK button not found' }
     $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Start-Sleep -Milliseconds 800
+    # Wait for the modal dialog to close and the main window to be re-enabled.
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 5000) {
+        Start-Sleep -Milliseconds 200
+        $stillOpen = $main.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $dlgCond)
+        if ($null -eq $stillOpen) { break }
+    }
+    Start-Sleep -Milliseconds 300
 
     $mainEdit = $main.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editCond)
-    if ($null -eq $mainEdit) { throw 'Main output edit not found' }
+    if ($null -eq $mainEdit) {
+        # ES_MULTILINE read-only edit may surface as a Document control on some UIA providers.
+        $docCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Document)
+        $mainEdit = $main.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+    }
+    if ($null -eq $mainEdit) {
+        $all = $main.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($el in $all) { Write-Host ("  UIA: {0} name='{1}' id='{2}' class='{3}'" -f $el.Current.ControlType.ProgrammaticName, $el.Current.Name, $el.Current.AutomationId, $el.Current.ClassName) }
+        throw 'Main output edit not found'
+    }
     $outVp = $mainEdit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
     $text = $outVp.Current.Value
     Write-Host "Output after modal OK: $text"
