@@ -20,7 +20,7 @@ typedef enum _SHUTDOWN_ACTION {
 typedef NTSTATUS (NTAPI *PFN_ZW_SHUTDOWN_SYSTEM)(_In_ SHUTDOWN_ACTION Action);
 static PFN_ZW_SHUTDOWN_SYSTEM g_pfnZwShutdownSystem = NULL;
 
-/* 被拦截的关机次数统计（inline hook 不回调驱动，当前通过 BgSrv 辅助统计） */
+/* Absolute count of shutdown calls blocked by GSH inline hooks and sampled from per-process counters. */
 static volatile ULONG g_BlockedCount = 0;
 static volatile BOOLEAN g_ExitRequested = FALSE;
 
@@ -530,6 +530,7 @@ static NTSTATUS GshIoctlQueryLockStatus(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     status->HookedCount = hooked;
     status->FailedCount = failed;
     status->PendingCount = pending;
+    g_BlockedCount += HookSampleBlockedCount();
     status->BlockedCount = g_BlockedCount;
     status->Reserved[0] = g_ExitRequested ? 1 : 0;
     Irp->IoStatus.Information = sizeof(GSH_LOCK_STATUS);

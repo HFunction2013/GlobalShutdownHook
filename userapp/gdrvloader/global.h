@@ -45,6 +45,30 @@ WindUnloadDriver(
 	_In_ BOOLEAN Hidden
 	);
 
+// persistent GIO kernel R/W used by embedded PPLControl
+NTSTATUS
+GioStartPersistent(
+	_In_ PCWSTR LoaderPath
+	);
+
+NTSTATUS
+GioStopPersistent(
+	);
+
+NTSTATUS
+GioReadKernel(
+	_In_ ULONG_PTR KernelAddress,
+	_Out_writes_bytes_(Size) PVOID Buffer,
+	_In_ ULONG Size
+	);
+
+NTSTATUS
+GioWriteKernel(
+	_In_ ULONG_PTR KernelAddress,
+	_In_reads_bytes_(Size) const VOID *Buffer,
+	_In_ ULONG Size
+	);
+
 // sysinfo.cpp
 NTSTATUS
 PrintSystemInformation(

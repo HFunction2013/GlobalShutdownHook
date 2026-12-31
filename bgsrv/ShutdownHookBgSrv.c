@@ -465,6 +465,20 @@ static LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     case WM_TIMER:
         if (wParam == TIMER_OVERLAY_ID) {
             ULONG oldState = g_currentStatus.LockState;
+
+            /* Refresh Auxiliary's absolute counter BEFORE QueryDriverStatus so
+             * the value painted this tick is current (issue #22). */
+            ULONG auxDelta = QueryAuxBlockedDelta();
+            if (auxDelta > 0) {
+                WCHAR szMsg[192];
+                swprintf_s(szMsg, ARRAYSIZE(szMsg),
+                    L"Auxiliary driver blocked %lu shutdown-related call(s) (NtShutdownSystem / NtInitiatePowerAction).",
+                    auxDelta);
+                MessageBoxW(NULL, szMsg,
+                    L"Shutdown blocked by Auxiliary",
+                    MB_ICONWARNING | MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+            }
+
             BOOL driverOk = QueryDriverStatus();
 
             /* ===== 驱动被卸载检测 =====
@@ -503,19 +517,6 @@ static LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             }
             g_lastLockState = g_currentStatus.LockState;
 
-            /* issue #5: Auxiliary 拦截计数增量检测：有新增拦截时弹窗通知 */
-            {
-                ULONG auxDelta = QueryAuxBlockedDelta();
-                if (auxDelta > 0) {
-                    WCHAR szMsg[192];
-                    swprintf_s(szMsg, ARRAYSIZE(szMsg),
-                        L"Auxiliary driver blocked %lu shutdown-related call(s) (NtShutdownSystem / NtTerminateProcess / NtUnloadDriver / NtInitiatePowerAction).",
-                        auxDelta);
-                    MessageBoxW(NULL, szMsg,
-                        L"Shutdown blocked by Auxiliary",
-                        MB_ICONWARNING | MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
-                }
-            }
 
             InvalidateRect(hWnd, NULL, FALSE);
         }

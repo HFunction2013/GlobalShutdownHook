@@ -1,8 +1,10 @@
 # ============================================================
 #  GlobalShutdownHook - GitHub Actions CI
 #
-#  - Build: Windows x64 (Release/Debug) with WDK
-#  - Artifacts: upload .sys + .exe + .pdb
+#  - Build three release variants on Windows x64:
+#      BYOVD, testsigning, testsigning-cer
+#  - Sign drivers and clients with an HFunction2013 code-signing cert
+#  - Run UIAutomation-based GUI smoke test
 # ============================================================
 
 name: CI
@@ -19,20 +21,14 @@ env:
   PLATFORM: x64
 
 jobs:
-  # ============================================================
-  #  Job 1: Build kernel driver + user app on Windows
-  # ============================================================
   build:
-    name: Build Release
+    name: Build signed release variants
     runs-on: windows-2022
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # --------------------------------------------------------
-      # Cache Windows SDK 10.0.26100 layout
-      # --------------------------------------------------------
       - name: Cache Windows SDK 10.0.26100 layout
         id: cache-sdk
         uses: actions/cache@v5
@@ -63,19 +59,15 @@ jobs:
           $ProgressPreference = 'SilentlyContinue'
           $layout = "C:\winsdk-layout\10.0.26100.0"
           $sdkExe = Join-Path $layout "winsdksetup.exe"
-          if (-not (Test-Path $sdkExe)) {
-            Write-Error "Layout installer not found: $sdkExe"
-            exit 1
-          }
+          if (-not (Test-Path $sdkExe)) { Write-Error "Layout installer not found: $sdkExe"; exit 1 }
           Write-Host "Installing SDK silently from local layout ..."
           $p = Start-Process -FilePath $sdkExe `
             -ArgumentList "/features","+","/quiet","/norestart" `
             -Wait -PassThru -NoNewWindow
           Write-Host "SDK installer exit code: $($p.ExitCode)"
           $ntifs = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km\ntifs.h"
-          if (Test-Path $ntifs) {
-            Write-Host "OK: SDK 26100 + ntifs.h verified"
-          } else {
+          if (Test-Path $ntifs) { Write-Host "OK: SDK 26100 + ntifs.h verified" }
+          else {
             Write-Host "ERROR: ntifs.h not found. Available SDKs:"
             Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -ErrorAction SilentlyContinue | Select-Object Name
             exit 1
@@ -84,94 +76,61 @@ jobs:
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v3
 
-      # --------------------------------------------------------
-      # Build the main solution (GlobalShutdownHook driver + user apps)
-      # --------------------------------------------------------
-      - name: Build GlobalShutdownHook Release|${{ env.PLATFORM }}
-        shell: cmd
-        run: |
-          msbuild %SOLUTION% /p:Configuration=Release /p:Platform=%PLATFORM% /m /v:minimal /nologo
-
-      # --------------------------------------------------------
-      # Build PPLControl (user-mode EXE, independent project)
-      # --------------------------------------------------------
-      - name: Build PPLControl Release|${{ env.PLATFORM }}
-        shell: cmd
-        run: |
-          msbuild external\PPLcontrol\PPLcontrol.sln /p:Configuration=Release /p:Platform=%PLATFORM% /m /v:minimal /nologo
-
-      # --------------------------------------------------------
-      # Build HideProcessesDKOM (kernel driver, independent project)
-      # --------------------------------------------------------
-      - name: Build HideProcessesDKOM Release|${{ env.PLATFORM }}
-        shell: cmd
-        run: |
-          msbuild external\HideProcessesDKOM\HideProcess\HideProcess.sln /p:Configuration=Release /p:Platform=%PLATFORM% /m /v:minimal /nologo
-
-      - name: List build output
+      - name: Generate HFunction2013 signing certificate
         shell: pwsh
         run: |
-          $outDir = "bin\$env:PLATFORM\Release"
-          if (Test-Path $outDir) {
-            Get-ChildItem $outDir | Select-Object Name, Length | Format-Table -AutoSize
-          } else {
-            Write-Output "Output directory not found: $outDir"
-          }
-          # PPLControl output
-          $pplOut = "external\PPLcontrol\PPLcontrol\bin\$env:PLATFORM\Release"
-          if (Test-Path $pplOut) {
-            Write-Output "`nPPLControl output:"
-            Get-ChildItem $pplOut | Select-Object Name, Length | Format-Table -AutoSize
-          }
-          # HideProcess output
-          $dkomOut = "external\HideProcessesDKOM\HideProcess\HideProcess\x64\Release"
-          if (Test-Path $dkomOut) {
-            Write-Output "`nHideProcess output:"
-            Get-ChildItem $dkomOut | Select-Object Name, Length | Format-Table -AutoSize
-          }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\certs" | Out-Null
+          $pwd = ConvertTo-SecureString -String 'GlobalShutdownHook-TestSign-2026!' -Force -AsPlainText
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=HFunction2013' `
+            -FriendlyName 'HFunction2013' -CertStoreLocation 'Cert:\CurrentUser\My' `
+            -KeyExportPolicy Exportable -KeyLength 2048 -HashAlgorithm SHA256 `
+            -NotBefore (Get-Date).AddDays(-1) -NotAfter (Get-Date).AddYears(10)
+          $pfx = Join-Path $env:RUNNER_TEMP 'certs\HFunction2013.pfx'
+          $cer = Join-Path $env:RUNNER_TEMP 'certs\HFunction2013.cer'
+          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pwd | Out-Null
+          Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+          Write-Host "Certificate subject: $($cert.Subject) thumbprint: $($cert.Thumbprint)"
+          "CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CERT_CER=$cer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      # --------------------------------------------------------
-      # Copy all binaries to a single output dir for upload
-      # --------------------------------------------------------
-      - name: Collect all binaries
+      - name: Build, sign and package all variants
         shell: pwsh
         run: |
-          $outDir = "bin\$env:PLATFORM\Release"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          foreach ($variant in @('BYOVD','testsigning','testsigning-cer')) {
+            Write-Host "========== Building $variant =========="
+            & .\scripts\build.ps1 -Variant $variant -CertThumbprint $env:CERT_THUMBPRINT -CertCerPath $env:CERT_CER
+            if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed for $variant" }
+          }
 
-          # Copy PPLControl.exe
-          $pplExe = Get-ChildItem -Path "external\PPLcontrol" -Filter "PPLcontrol.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($pplExe) { Copy-Item $pplExe.FullName $outDir -Force; Write-Output "Copied: $($pplExe.Name)" }
-
-          # Copy HideProcess.sys
-          $dkomSys = Get-ChildItem -Path "external\HideProcessesDKOM" -Filter "HideProcess.sys" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($dkomSys) { Copy-Item $dkomSys.FullName $outDir -Force; Write-Output "Copied: $($dkomSys.Name)" }
-
-          # Copy RTCore64.sys if present (BYOVD, not built from source)
-          Write-Output "Note: RTCore64.sys must be provided separately (BYOVD driver)"
-
-      # --------------------------------------------------------
-      # Upload artifacts - Binaries only
-      # --------------------------------------------------------
-      - name: Upload binaries
+      - name: Upload signed variant packages
         uses: actions/upload-artifact@v6
         with:
-          name: GlobalShutdownHook-${{ env.PLATFORM }}-Release-bin
-          path: |
-            bin/${{ env.PLATFORM }}/Release/*.sys
-            bin/${{ env.PLATFORM }}/Release/*.exe
-            bin/${{ env.PLATFORM }}/Release/*.dll
+          name: GlobalShutdownHook-x64-Release-variants
+          path: dist/*.zip
           if-no-files-found: error
           retention-days: 30
 
-      # --------------------------------------------------------
-      # Upload artifacts - PDB symbols only
-      # --------------------------------------------------------
-      - name: Upload PDB symbols
-        uses: actions/upload-artifact@v6
+  gui-uia:
+    name: GUI UIAutomation smoke test
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download signed variant packages
+        uses: actions/download-artifact@v6
         with:
-          name: GlobalShutdownHook-${{ env.PLATFORM }}-Release-pdb
-          path: |
-            bin/${{ env.PLATFORM }}/Release/*.pdb
-          if-no-files-found: warn
-          retention-days: 30
+          name: GlobalShutdownHook-x64-Release-variants
+          path: dist
+
+      - name: Extract BYOVD package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path gui-test | Out-Null
+          Expand-Archive -Path dist\GlobalShutdownHook-x64-BYOVD.zip -DestinationPath gui-test -Force
+
+      - name: Run UIAutomation GUI test
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File ci\gui-uia-test.ps1 -ExePath (Resolve-Path gui-test\ClientGUI.exe)

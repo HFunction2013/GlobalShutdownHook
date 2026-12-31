@@ -31,4 +31,10 @@ PCWSTR  HookGetFunctionName(ULONG FunctionId);
 PCWSTR  HookGetModuleName(ULONG FunctionId);
 PCSTR   HookGetExportName(ULONG FunctionId);
 
+/*
+ * Sample per-process inline-hook counters since the last call.
+ * Returns newly observed blocked API calls.
+ */
+ULONG    HookSampleBlockedCount(VOID);
+
 #endif /* GSH_HOOK_H */

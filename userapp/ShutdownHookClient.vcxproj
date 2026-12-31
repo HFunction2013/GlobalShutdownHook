@@ -67,8 +67,11 @@
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='BYOVD'">GSH_VARIANT_BYOVD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='testsigning'">GSH_VARIANT_TESTSIGNING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(GshVariant)'=='testsigning-cer'">GSH_VARIANT_TESTSIGNING_CER;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
-      <AdditionalIncludeDirectories>$(SolutionDir)driver;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)driver;$(SolutionDir)userapp\pplcontrol;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <Optimization Condition="'$(Configuration)'=='Debug'">Disabled</Optimization>
       <Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization>
       <FunctionLevelLinking Condition="'$(Configuration)'=='Release'">true</FunctionLevelLinking>
@@ -78,14 +81,21 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
+      <AdditionalManifestFiles>ClientGUI\ShutdownHookClient.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>advapi32.lib;user32.lib;shlwapi.lib;ntdll.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>advapi32.lib;user32.lib;shlwapi.lib;ntdll.lib;crypt32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <EnableCOMDATFolding Condition="'$(Configuration)'=='Release'">true</EnableCOMDATFolding>
       <OptimizeReferences Condition="'$(Configuration)'=='Release'">true</OptimizeReferences>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="ShutdownHookClient.c" />
+    <ClCompile Include="variant_prep.c" />
+    <ClCompile Include="ppl_bridge.cpp" />
+    <ClCompile Include="pplcontrol\Controller.cpp" />
+    <ClCompile Include="pplcontrol\OffsetFinder.cpp" />
+    <ClCompile Include="pplcontrol\KernelIo.cpp" />
+    <ClCompile Include="pplcontrol\Utils.cpp" />
     <ClCompile Include="gdrv_bridge.cpp" />
     <ClCompile Include="gdrvloader\exploit\swind2.cpp" />
     <ClCompile Include="gdrvloader\exploit\pe.cpp" />
@@ -99,7 +109,6 @@
     <ClInclude Include="gdrvloader\hde\hde64.h" />
     <ClInclude Include="gdrvloader\hde\table64.h" />
     <ClInclude Include="gdrvloader\utils\ntdll.h" />
-    <ClInclude Include="RTCore64_embedded.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />

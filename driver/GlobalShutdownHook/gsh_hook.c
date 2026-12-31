@@ -28,17 +28,135 @@ ZwProtectVirtualMemory(
     _Out_ PULONG OldProtect
 );
 
-#define PAGE_EXECUTE_READWRITE 0x40
+NTSYSAPI
+NTSTATUS
+NTAPI
+ZwAllocateVirtualMemory(
+    _In_ HANDLE ProcessHandle,
+    _Inout_ PVOID *BaseAddress,
+    _In_ ULONG_PTR ZeroBits,
+    _Inout_ PSIZE_T RegionSize,
+    _In_ ULONG AllocationType,
+    _In_ ULONG Protect
+);
 
-/* ---- Hook 字节模板 ---- */
-/* 64 位：48 C7 C0 01 00 00 00 C3  = mov rax, 1; ret */
-static const UCHAR g_HookBytes64[GSH_HOOK_BYTE_COUNT] = {
-    0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, 0xC3
-};
-/* 32 位：B8 01 00 00 00 C3 90 90  = mov eax, 1; ret; nop; nop */
-static const UCHAR g_HookBytes32[GSH_HOOK_BYTE_COUNT] = {
-    0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90
-};
+#ifndef PAGE_EXECUTE_READWRITE
+#define PAGE_EXECUTE_READWRITE 0x40
+#endif
+#ifndef PAGE_READWRITE
+#define PAGE_READWRITE 0x04
+#endif
+#ifndef MEM_COMMIT
+#define MEM_COMMIT 0x1000
+#endif
+#ifndef MEM_RESERVE
+#define MEM_RESERVE 0x2000
+#endif
+#define GSH_COUNTER_PAGE_SIZE 0x1000
+#define GSH_ALLOC_GRANULARITY 0x10000
+
+/* ---- Hook byte builders ----
+ * x64: F0 FF 05 <rip-rel32>  lock inc dword ptr [counter]
+ *      6A 01 58 C3          push 1; pop rax; ret
+ * x86: F0 FF 05 <abs32>      lock inc dword ptr [counter]
+ *      6A 01 58 C3          push 1; pop eax; ret
+ * Remaining bytes are NOP padding up to GSH_HOOK_BYTE_COUNT (16).
+ */
+static BOOLEAN BuildCounterHookBytes(BOOLEAN isWow64, PVOID targetAddr, PVOID counterAddr,
+                                     UCHAR out[GSH_HOOK_BYTE_COUNT])
+{
+    if (!targetAddr || !counterAddr) return FALSE;
+    RtlZeroMemory(out, GSH_HOOK_BYTE_COUNT);
+    out[0] = 0xF0; /* LOCK */
+    out[1] = 0xFF;
+    out[2] = 0x05; /* INC r/m32 with RIP-relative / absolute modrm */
+    if (isWow64) {
+        ULONG_PTR counter32 = (ULONG_PTR)counterAddr;
+        if (counter32 > 0xFFFFFFFFULL) return FALSE;
+        ULONG addr32 = (ULONG)counter32;
+        RtlCopyMemory(out + 3, &addr32, sizeof(addr32));
+    } else {
+        LONGLONG disp = (LONGLONG)counterAddr - ((LONGLONG)targetAddr + 7);
+        if (disp < (-2147483647LL - 1) || disp > 2147483647LL) return FALSE;
+        LONG disp32 = (LONG)disp;
+        RtlCopyMemory(out + 3, &disp32, sizeof(disp32));
+    }
+    out[7] = 0x6A;  /* push 1 */
+    out[8] = 0x01;
+    out[9] = 0x58;  /* pop rax/eax */
+    out[10] = 0xC3; /* ret */
+    for (int i = 11; i < GSH_HOOK_BYTE_COUNT; i++) out[i] = 0x90;
+    return TRUE;
+}
+
+static void BuildNoCounterHookBytes(BOOLEAN isWow64, UCHAR out[GSH_HOOK_BYTE_COUNT])
+{
+    RtlZeroMemory(out, GSH_HOOK_BYTE_COUNT);
+    if (isWow64) {
+        const UCHAR stub[6] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+        RtlCopyMemory(out, stub, sizeof(stub));
+    } else {
+        const UCHAR stub[8] = { 0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+        RtlCopyMemory(out, stub, sizeof(stub));
+    }
+    for (int i = (isWow64 ? 6 : 8); i < GSH_HOOK_BYTE_COUNT; i++) out[i] = 0x90;
+}
+
+/* Allocate a zeroed user page in the already-attached target process near the
+ * target function so a 32-bit RIP-relative displacement can reach it. */
+static NTSTATUS AllocateCounterPage(PVOID targetAddr, BOOLEAN isWow64, PVOID *OutCounter)
+{
+    *OutCounter = NULL;
+    SIZE_T size = GSH_COUNTER_PAGE_SIZE;
+    PVOID base = NULL;
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+
+    if (isWow64) {
+        ULONG_PTR hint = 0x10000000ULL;
+        for (ULONG i = 0; i < 1024; i++, hint += GSH_ALLOC_GRANULARITY) {
+            base = (PVOID)hint;
+            size = GSH_COUNTER_PAGE_SIZE;
+            status = ZwAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size,
+                                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (NT_SUCCESS(status)) { *OutCounter = base; return STATUS_SUCCESS; }
+        }
+        return status;
+    }
+
+    ULONG_PTR target = (ULONG_PTR)targetAddr;
+    ULONG_PTR aligned = target & ~(GSH_ALLOC_GRANULARITY - 1);
+    for (ULONG i = 1; i <= 512; i++) {
+        ULONG_PTR delta = (ULONG_PTR)i * GSH_ALLOC_GRANULARITY;
+        ULONG_PTR candidates[2];
+        candidates[0] = (aligned > delta) ? (aligned - delta) : 0;
+        candidates[1] = aligned + delta;
+        for (int c = 0; c < 2; c++) {
+            ULONG_PTR hint = candidates[c];
+            if (hint < 0x10000ULL || hint > 0x7FFFFFFF0000ULL) continue;
+            if ((LONGLONG)hint - ((LONGLONG)targetAddr + 7) < (-2147483647LL - 1) ||
+                (LONGLONG)hint - ((LONGLONG)targetAddr + 7) > 2147483647LL) continue;
+            base = (PVOID)hint;
+            size = GSH_COUNTER_PAGE_SIZE;
+            status = ZwAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size,
+                                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (NT_SUCCESS(status)) { *OutCounter = base; return STATUS_SUCCESS; }
+        }
+    }
+
+    /* Last resort: let Windows choose any address within RIP-relative range. */
+    base = NULL;
+    size = GSH_COUNTER_PAGE_SIZE;
+    status = ZwAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size,
+                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (NT_SUCCESS(status)) {
+        LONGLONG disp = (LONGLONG)base - ((LONGLONG)targetAddr + 7);
+        if (disp >= (-2147483647LL - 1) && disp <= 2147483647LL) {
+            *OutCounter = base;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_UNSUCCESSFUL;
+}
 
 /* ---- 辅助：安全写用户态内存 ---- */
 static NTSTATUS SafeWrite(PVOID Dst, PVOID Src, SIZE_T Size)
@@ -115,11 +233,9 @@ NTSTATUS HookPerform(HANDLE Pid, PCWSTR ModuleName, ULONG FunctionId)
     UNREFERENCED_PARAMETER(ModuleName);
 
     /* 0. 快速检查：如果已经 hook 成功，跳过（去重） */
-    {
-        PGSH_HOOK_ENTRY existing = StateFind(Pid, FunctionId);
-        if (existing && existing->State == HOOK_STATE_HOOKED) {
-            return STATUS_SUCCESS;
-        }
+    PGSH_HOOK_ENTRY existingEntry = StateFind(Pid, FunctionId);
+    if (existingEntry && existingEntry->State == HOOK_STATE_HOOKED) {
+        return STATUS_SUCCESS;
     }
 
     /* 1. 查找进程对象 */
@@ -162,6 +278,17 @@ NTSTATUS HookPerform(HANDLE Pid, PCWSTR ModuleName, ULONG FunctionId)
 
     targetAddr = funcAddr;
 
+    /* 4b. Reuse or allocate the per-entry user-mode counter page. */
+    PVOID counterAddr = NULL;
+    BOOLEAN newCounter = FALSE;
+    if (existingEntry && existingEntry->CounterAddress != NULL) {
+        counterAddr = existingEntry->CounterAddress;
+    } else if (NT_SUCCESS(AllocateCounterPage(targetAddr, isWow64, &counterAddr))) {
+        newCounter = TRUE;
+    } else {
+        counterAddr = NULL;
+    }
+
     /* 5. 保存原始字节 */
     __try {
         ProbeForRead(targetAddr, GSH_HOOK_BYTE_COUNT, 1);
@@ -188,9 +315,15 @@ NTSTATUS HookPerform(HANDLE Pid, PCWSTR ModuleName, ULONG FunctionId)
         return status;
     }
 
-    /* 7. 写入 hook 字节 */
-    const UCHAR *hookBytes = isWow64 ? g_HookBytes32 : g_HookBytes64;
-    status = SafeWrite(targetAddr, (PVOID)hookBytes, GSH_HOOK_BYTE_COUNT);
+    /* 7. 写入 hook 字节（包含每进程计数 stub） */
+    UCHAR hookBytes[GSH_HOOK_BYTE_COUNT];
+    if (counterAddr && BuildCounterHookBytes(isWow64, targetAddr, counterAddr, hookBytes)) {
+        status = SafeWrite(targetAddr, hookBytes, GSH_HOOK_BYTE_COUNT);
+    } else {
+        BuildNoCounterHookBytes(isWow64, hookBytes);
+        status = SafeWrite(targetAddr, hookBytes, GSH_HOOK_BYTE_COUNT);
+        counterAddr = NULL;
+    }
 
     /* 8. 恢复原保护属性（无论写入成功与否） */
     PVOID restoreAddr = targetAddr;
@@ -222,6 +355,16 @@ NTSTATUS HookPerform(HANDLE Pid, PCWSTR ModuleName, ULONG FunctionId)
     entry = StateFindOrCreate(Pid, HookGetModuleName(FunctionId), FunctionId);
     if (entry) {
         entry->TargetAddress = targetAddr;
+        if (existingEntry && existingEntry->CounterAddress == counterAddr) {
+            /* Reused counter keeps its cumulative value and reported baseline. */
+        } else {
+            entry->CounterAddress = counterAddr;
+            entry->ReportedCount = 0;
+        }
+        if (newCounter && counterAddr) {
+            /* Newly allocated page is already zeroed; baseline starts at 0. */
+            entry->ReportedCount = 0;
+        }
         RtlCopyMemory(entry->OriginalBytes, originalBytes, GSH_HOOK_BYTE_COUNT);
         entry->OriginalProtection = oldProtect;
         entry->IsWow64 = isWow64;
@@ -309,4 +452,44 @@ VOID HookRestoreAll(VOID)
     RESTORE_CTX ctx = {0, 0};
     StateEnumerate(RestoreCallback, &ctx);
     DbgPrint("GSH: Restored %u hooks, %u failed\n", ctx.Restored, ctx.Failed);
+}
+
+
+/* ---- Sample per-process hook counters ---- */
+typedef struct _BLOCKED_SAMPLE_CTX {
+    ULONG Delta;
+} BLOCKED_SAMPLE_CTX;
+
+static BOOLEAN SampleBlockedCallback(PGSH_HOOK_ENTRY Entry, PVOID Context)
+{
+    BLOCKED_SAMPLE_CTX *ctx = (BLOCKED_SAMPLE_CTX *)Context;
+    if (!Entry || Entry->State != HOOK_STATE_HOOKED || !Entry->Process || !Entry->CounterAddress)
+        return TRUE;
+
+    ULONG observed = 0;
+    KAPC_STATE apcState;
+    KeStackAttachProcess(Entry->Process, &apcState);
+    __try {
+        ProbeForRead(Entry->CounterAddress, sizeof(LONG), 1);
+        observed = (ULONG)(*(volatile LONG *)Entry->CounterAddress);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        observed = 0;
+    }
+    KeUnstackDetachProcess(&apcState);
+
+    ULONG delta = 0;
+    if (observed > Entry->ReportedCount)
+        delta = observed - Entry->ReportedCount;
+    else if (observed < Entry->ReportedCount)
+        delta = observed; /* counter page was reset or PID was reused */
+    Entry->ReportedCount = observed;
+    ctx->Delta += delta;
+    return TRUE;
+}
+
+ULONG HookSampleBlockedCount(VOID)
+{
+    BLOCKED_SAMPLE_CTX ctx = {0};
+    StateEnumerate(SampleBlockedCallback, &ctx);
+    return ctx.Delta;
 }

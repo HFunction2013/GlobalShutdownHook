@@ -148,7 +148,7 @@ PsGetProcessImageFileName(
 #define GSH_MAX_HOOK_ENTRIES   4096
 #define GSH_PROCESS_NAME_LEN   16
 #define GSH_MODULE_NAME_LEN    32
-#define GSH_HOOK_BYTE_COUNT    8   /* 覆盖的字节数：64位 mov rax,1+ret 或 32位 mov eax,1+ret+nop */
+#define GSH_HOOK_BYTE_COUNT    16  /* 64/32-bit hook stub: lock inc [counter]; push 1; pop rax/eax; ret */
 
 /* ---- 数据结构 ---- */
 #pragma pack(push, 8)
