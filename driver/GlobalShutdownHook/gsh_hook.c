@@ -40,10 +40,18 @@ ZwAllocateVirtualMemory(
     _In_ ULONG Protect
 );
 
+#ifndef PAGE_EXECUTE_READWRITE
 #define PAGE_EXECUTE_READWRITE 0x40
+#endif
+#ifndef PAGE_READWRITE
 #define PAGE_READWRITE 0x04
+#endif
+#ifndef MEM_COMMIT
 #define MEM_COMMIT 0x1000
+#endif
+#ifndef MEM_RESERVE
 #define MEM_RESERVE 0x2000
+#endif
 #define GSH_COUNTER_PAGE_SIZE 0x1000
 #define GSH_ALLOC_GRANULARITY 0x10000
 
@@ -65,7 +73,7 @@ static BOOLEAN BuildCounterHookBytes(BOOLEAN isWow64, PVOID targetAddr, PVOID co
     if (isWow64) {
         ULONG_PTR counter32 = (ULONG_PTR)counterAddr;
         if (counter32 > 0xFFFFFFFFULL) return FALSE;
-        DWORD addr32 = (DWORD)counter32;
+        ULONG addr32 = (ULONG)counter32;
         RtlCopyMemory(out + 3, &addr32, sizeof(addr32));
     } else {
         LONGLONG disp = (LONGLONG)counterAddr - ((LONGLONG)targetAddr + 7);

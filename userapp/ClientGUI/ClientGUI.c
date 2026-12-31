@@ -121,8 +121,8 @@ static LRESULT CALLBACK ModalDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         }
         dlg->hEdit1=hEdits[0]; dlg->hEdit2=hEdits[1]; dlg->hEdit3=hEdits[2];
         int btnY=y+5;
-        HWND hOk=CreateWindowW(L"BUTTON",L"OK",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,100,btnY,80,30,hWnd,(HMENU)IDOK,hInst,NULL);
-        HWND hCancel=CreateWindowW(L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,195,btnY,80,30,hWnd,(HMENU)IDCANCEL,hInst,NULL);
+        HWND hOk=CreateWindowW(L"BUTTON",L"OK",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,100,btnY,80,30,hWnd,(HMENU)IDOK,hInst,NULL);
+        HWND hCancel=CreateWindowW(L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,195,btnY,80,30,hWnd,(HMENU)IDCANCEL,hInst,NULL);
         SendMessageW(hOk,WM_SETFONT,(WPARAM)g_hFontBold,TRUE);
         SendMessageW(hCancel,WM_SETFONT,(WPARAM)g_hFont,TRUE);
         if(hEdits[0]) SetFocus(hEdits[0]);
@@ -610,6 +610,7 @@ static void CreateGuiFonts(void) {
 }
 
 #define WM_APP_REFRESH (WM_APP + 1)
+#define WM_APP_SELFTEST (WM_APP + 55)
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     static HINSTANCE s_hInst=NULL;
@@ -630,6 +631,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         LogOutput(L"GlobalShutdownHook GUI Control Panel\r\n");
         LogOutput(L"==================================\r\n");
         LogOutput(L"Click 'Init' to load drivers and start BgSrv.\r\n\r\n");
+        if(wcsstr(GetCommandLineW(),L"--ui-selftest")) PostMessageW(hWnd,WM_APP_SELFTEST,0,0);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -650,6 +652,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         break;
+    }
+    case WM_APP_SELFTEST: {
+        WCHAR value[256]={0};
+        int r=ShowModalDialog(s_hInst,L"UI Self Test",L"Test Value:",NULL,NULL,1,FALSE,value,NULL,NULL);
+        LogOutput(L"[SELFTEST] dialog result=%d value=%ws\r\n",r,value);
+        return 0;
     }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC hdc=BeginPaint(hWnd,&ps); RECT rc; GetClientRect(hWnd,&rc);

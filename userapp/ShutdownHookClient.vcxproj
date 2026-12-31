@@ -91,11 +91,11 @@
   <ItemGroup>
     <ClCompile Include="ShutdownHookClient.c" />
     <ClCompile Include="variant_prep.c" />
-    <ClCompile Include="..\ppl_bridge.cpp" />
-    <ClCompile Include="..\pplcontrol\Controller.cpp" />
-    <ClCompile Include="..\pplcontrol\OffsetFinder.cpp" />
-    <ClCompile Include="..\pplcontrol\RTCore.cpp" />
-    <ClCompile Include="..\pplcontrol\Utils.cpp" />
+    <ClCompile Include="ppl_bridge.cpp" />
+    <ClCompile Include="pplcontrol\Controller.cpp" />
+    <ClCompile Include="pplcontrol\OffsetFinder.cpp" />
+    <ClCompile Include="pplcontrol\RTCore.cpp" />
+    <ClCompile Include="pplcontrol\Utils.cpp" />
     <ClCompile Include="gdrv_bridge.cpp" />
     <ClCompile Include="gdrvloader\exploit\swind2.cpp" />
     <ClCompile Include="gdrvloader\exploit\pe.cpp" />

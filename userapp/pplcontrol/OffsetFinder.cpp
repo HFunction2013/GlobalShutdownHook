@@ -1,7 +1,9 @@
 #include "OffsetFinder.h"
 #include "RTCore.h"
 #include "Utils.h"
-#include "../gdrvloader/global.h"
+extern NTSTATUS MapFileSectionView(PCWCHAR Filename, BOOLEAN ForceDisableAslr, PVOID *ImageBase, PSIZE_T ViewSize);
+extern PVOID GetProcedureAddress(ULONG_PTR DllBase, PCSTR RoutineName);
+extern "C" NTSTATUS NTAPI NtUnmapViewOfSection(HANDLE ProcessHandle, PVOID BaseAddress);
 
 OffsetFinder::OffsetFinder()
 {
@@ -22,7 +24,7 @@ OffsetFinder::~OffsetFinder()
 {
 	if (_KernelModule)
 	{
-		NtUnmapViewOfSection(NtCurrentProcess(), _KernelModule);
+		NtUnmapViewOfSection((HANDLE)(LONG_PTR)-1, _KernelModule);
 		_KernelModule = NULL;
 	}
 }
